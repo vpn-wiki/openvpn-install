@@ -80,14 +80,14 @@ The script supports these Linux distributions:
 | AlmaLinux >= 8      | ✅ 🤖   |
 | Amazon Linux 2023   | ✅ 🤖   |
 | Arch Linux          | ✅ 🤖   |
-| CentOS Stream >= 8  | ✅ 🤖   |
-| Debian >= 11        | ✅ 🤖   |
-| Fedora >= 40        | ✅ 🤖   |
+| CentOS Stream >= 9  | ✅ 🤖   |
+| Debian >= 12        | ✅ 🤖   |
+| Fedora >= 44        | ✅ 🤖   |
 | openSUSE Leap >= 16 | ✅ 🤖   |
 | openSUSE Tumbleweed | ✅ 🤖   |
 | Oracle Linux >= 8   | ✅ 🤖   |
 | Rocky Linux >= 8    | ✅ 🤖   |
-| Ubuntu >= 18.04     | ✅ 🤖   |
+| Ubuntu >= 22.04     | ✅ 🤖   |
 
 To be noted:
 
@@ -327,14 +327,14 @@ Local networks must use network-aligned IPv4 or IPv6 CIDRs and must not overlap 
 
 DNS settings are pushed only when internet routing through the VPN is enabled.
 
-- `--dns <provider>` - DNS provider (default: `cloudflare`). Options: `system`, `unbound`, `cloudflare`, `quad9`, `quad9-uncensored`, `fdn`, `dnswatch`, `opendns`, `google`, `yandex`, `adguard`, `nextdns`, `custom`
+- `--dns <provider>` - DNS provider (default: `cloudflare`). Options: `system`, `unbound`, `cloudflare`, `quad9`, `quad9-uncensored`, `opendns`, `google`, `yandex`, `adguard`, `nextdns`, `custom`
 - `--dns-primary <ip>` - Custom primary DNS (requires `--dns custom`)
 - `--dns-secondary <ip>` - Custom secondary DNS (requires `--dns custom`)
 
 **Security Options:**
 
 - `--cipher <cipher>` - Data cipher (default: `AES-128-GCM`). Options: `AES-128-GCM`, `AES-192-GCM`, `AES-256-GCM`, `AES-128-CBC`, `AES-192-CBC`, `AES-256-CBC`, `CHACHA20-POLY1305`
-- `--cert-type <ecdsa|rsa>` - Certificate type (default: `ecdsa`)
+- `--cert-type <ecdsa|ed25519|rsa>` - Certificate type (default: `ecdsa`)
 - `--cert-curve <curve>` - ECDSA curve (default: `prime256v1`). Options: `prime256v1`, `secp384r1`, `secp521r1`
 - `--rsa-bits <2048|3072|4096>` - RSA key size (default: `2048`)
 - `--hmac <alg>` - HMAC algorithm (default: `SHA256`). Options: `SHA256`, `SHA384`, `SHA512`
@@ -342,7 +342,7 @@ DNS settings are pushed only when internet routing through the VPN is enabled.
 - `--auth-mode <mode>` - Authentication mode (default: `pki`). Options: `pki` (CA-based), `fingerprint` (peer-fingerprint, requires OpenVPN 2.6+)
 - `--tls-version-min <1.2|1.3>` - Minimum TLS version (default: `1.2`)
 - `--tls-ciphersuites <list>` - TLS 1.3 cipher suites, colon-separated (default: `TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256`)
-- `--tls-groups <list>` - Key exchange groups, colon-separated (default: `X25519:prime256v1:secp384r1:secp521r1`)
+- `--tls-groups <list>` - Key exchange groups, colon-separated (default: `X25519:prime256v1:secp384r1:secp521r1`, with `X25519MLKEM768` first on OpenSSL 3.5+)
 - `--server-cert-days <n>` - Server cert validity in days (default: `3650`)
 
 **Client Options:**
@@ -408,11 +408,11 @@ More Q&A in [FAQ.md](FAQ.md).
 
 **Q:** Which OpenVPN client do you recommend?
 
-**A:** If possible, an official OpenVPN 2.4 client.
+**A:** An official client that is kept up to date. The default settings use `tls-crypt-v2`, which needs OpenVPN 2.5 or newer, and fingerprint mode needs OpenVPN 2.6 or newer.
 
-- Windows: [The official OpenVPN community client](https://openvpn.net/index.php/download/community-downloads.html).
-- Linux: The `openvpn` package from your distribution. There is an [official APT repository](https://community.openvpn.net/openvpn/wiki/OpenvpnSoftwareRepos) for Debian/Ubuntu based distributions.
-- macOS: [Tunnelblick](https://tunnelblick.net/), [Viscosity](https://www.sparklabs.com/viscosity/), [OpenVPN for Mac](https://openvpn.net/client-connect-vpn-for-mac-os/).
+- Windows: [The official OpenVPN community client](https://openvpn.net/community/).
+- Linux: The `openvpn` package from your distribution. There is an [official APT repository](https://community.openvpn.net/Pages/OpenVPN%20software%20repos) for Debian/Ubuntu based distributions.
+- macOS: [Tunnelblick](https://tunnelblick.net/), [Viscosity](https://www.sparklabs.com/viscosity/), [OpenVPN Connect](https://openvpn.net/client/).
 - Android: [OpenVPN for Android](https://play.google.com/store/apps/details?id=de.blinkt.openvpn).
 - iOS: [The official OpenVPN Connect client](https://itunes.apple.com/us/app/openvpn-connect/id590379981).
 
@@ -448,10 +448,11 @@ OpenVPN 2.3 and earlier shipped with outdated defaults like Blowfish (BF-CBC), T
 - **OpenVPN 2.4** (2016): Added ECDSA, ECDH, AES-GCM, NCP (cipher negotiation), and tls-crypt
 - **OpenVPN 2.5** (2020): Default cipher changed from BF-CBC to AES-256-GCM:AES-128-GCM, added ChaCha20-Poly1305, tls-crypt-v2, and TLS 1.3 support
 - **OpenVPN 2.6** (2023): TLS 1.2 minimum by default, compression blocked by default, `--peer-fingerprint` for PKI-less setups, and DCO kernel acceleration
+- **OpenVPN 2.7** (2026): Support for the `ovpn` DCO module built into Linux 6.16+, client-side handling of pushed DNS settings on Linux, BSD and macOS, epoch data keys, `--dh none` by default, and static-key (`--secret`) mode removed
 
-If you want more information about an option mentioned below, head to the [OpenVPN manual](https://community.openvpn.net/openvpn/wiki/Openvpn24ManPage). It is very complete.
+If you want more information about an option mentioned below, head to the [OpenVPN 2.7 manual](https://openvpn.net/community-docs/community-articles/openvpn-2-7-manual/). It is very complete.
 
-Certificate and PKI management is handled by [Easy-RSA](https://github.com/OpenVPN/easy-rsa). Default parameters are in the [vars.example](https://github.com/OpenVPN/easy-rsa/blob/v3.2.2/easyrsa3/vars.example) file.
+Certificate and PKI management is handled by [Easy-RSA](https://github.com/OpenVPN/easy-rsa). Default parameters are in the [vars.example](https://github.com/OpenVPN/easy-rsa/blob/master/easyrsa3/vars.example) file.
 
 ### Compression
 
@@ -487,9 +488,12 @@ OpenVPN 2.4 added support for ECDSA. Elliptic curve cryptography is faster, ligh
 This script provides:
 
 - ECDSA: `prime256v1`/`secp384r1`/`secp521r1` curves
+- Ed25519
 - RSA: `2048`/`3072`/`4096` bits keys
 
 It defaults to ECDSA with `prime256v1`.
+
+Ed25519 signatures do not depend on a random number for each signature, as ECDSA signatures do. But fewer clients support Ed25519. OpenVPN clients built with mbedTLS instead of OpenSSL cannot use Ed25519 certificates. Ed25519 certificates use the same control channel ciphers as ECDSA (`TLS-ECDHE-ECDSA-WITH-*`).
 
 OpenVPN uses `SHA-256` as the signature hash by default, and so does the script. It provides no other choice as of now.
 
@@ -568,7 +572,7 @@ The script supports the following ciphers:
 
 And defaults to `AES-128-GCM`.
 
-OpenVPN 2.4 added a feature called "NCP": _Negotiable Crypto Parameters_. It means you can provide a cipher suite like with HTTPS. It is set to `AES-256-GCM:AES-128-GCM` by default and overrides the `--cipher` parameter when used with an OpenVPN 2.4 client. For the sake of simplicity, the script sets `--cipher` (fallback for non-NCP clients), `--data-ciphers` (modern OpenVPN 2.5+ naming), and `--ncp-ciphers` (legacy alias for OpenVPN 2.4 compatibility) to the cipher chosen above.
+OpenVPN 2.4 added a feature called "NCP": _Negotiable Crypto Parameters_. It means you can provide a cipher suite like with HTTPS. It is set to `AES-256-GCM:AES-128-GCM` by default and overrides the `--cipher` parameter when used with an OpenVPN 2.4 client. For the sake of simplicity, the script sets `--cipher` (fallback for older clients) and `--data-ciphers` (OpenVPN 2.5+ naming) to the cipher chosen above. Client configs omit the legacy `--ncp-ciphers` alias so OpenVPN 2.5+ does not warn about the rename; servers still emit it only when OpenVPN is older than 2.5.
 
 ### Control channel
 
@@ -615,6 +619,8 @@ X25519:prime256v1:secp384r1:secp521r1
 - **prime256v1**: NIST P-256, most compatible
 - **secp384r1**: NIST P-384, higher security
 - **secp521r1**: NIST P-521, highest security
+
+When OpenVPN uses OpenSSL 3.5 or later, the script puts `X25519MLKEM768` first. This hybrid group combines X25519 with ML-KEM-768, a post-quantum key exchange, so recorded traffic stays protected even if large quantum computers break X25519 later. Clients with OpenSSL 3.5+ (such as OpenVPN 2.7 on Debian 13 or Ubuntu 26.04) negotiate it. Older clients fall back to X25519.
 
 You can customize this with `--tls-groups`.
 
@@ -682,14 +688,13 @@ DCO was merged into the Linux kernel 6.16 (April 2025).
 
 **Requirements:**
 
-- OpenVPN 2.6.0 or later
-- Linux kernel 6.16+ (built-in) or `ovpn-dco` kernel module
-- UDP protocol (TCP is not supported)
+- OpenVPN 2.7+ with the `ovpn` kernel module, built into Linux 6.16+ or installed from [ovpn-backports](https://github.com/OpenVPN/ovpn-backports) on older kernels
+- Or OpenVPN 2.6 with the older out-of-tree `ovpn-dco` module
 - AEAD cipher (`AES-128-GCM`, `AES-256-GCM`, or `CHACHA20-POLY1305`)
 
-The script's default settings (AES-128-GCM, UDP) are DCO-compatible. When DCO is available and the configuration is compatible, OpenVPN will automatically use it for improved performance.
+The script's default cipher (AES-128-GCM) is DCO-compatible. On Linux, DCO works with both UDP and TCP. When DCO is available and the configuration is compatible, OpenVPN will automatically use it for improved performance.
 
-**Note:** DCO must be supported on both the server and the client for full acceleration. Client support is available in OpenVPN 2.6+ (Linux, Windows, FreeBSD) and OpenVPN Connect 3.4+ (Windows). macOS does not currently support DCO, but clients can still connect to DCO-enabled servers with partial performance benefits on the server-side.
+**Note:** DCO on the server speeds up packet processing on the server for every client. Clients don't need DCO, but they need OpenVPN 2.4 or newer. Each side only gets the speedup if it has DCO itself: OpenVPN supports DCO on Linux, FreeBSD and Windows, but not on macOS.
 
 The script will display the DCO availability status during installation.
 

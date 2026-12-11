@@ -36,10 +36,11 @@ For client renewals, a new `.ovpn` file will be generated that you need to distr
 
 **Q:** How do I fix DNS leaks?
 
-**A:** On Windows 10 DNS leaks are blocked by default with the `block-outside-dns` option.
-On Linux you need to add these lines to your `.ovpn` file based on your Distribution.
+**A:** On Windows, the client config includes the `block-outside-dns` option, which stops Windows from sending DNS queries outside the VPN.
 
-Debian 9, 10 and Ubuntu 16.04, 18.04
+On Linux, OpenVPN 2.7 and newer apply the DNS servers that the VPN server pushes, with the built-in `--dns-updown` script. It works with `systemd-resolved`, `resolvconf` and a plain `/etc/resolv.conf`. You don't need to change the `.ovpn` file, unless it already sets an `--up` script: in that case OpenVPN doesn't run `--dns-updown`.
+
+With OpenVPN 2.6 and older, add a helper script to your `.ovpn` file. On Debian and Ubuntu, the `openvpn` package ships one for `resolvconf`:
 
 ```
 script-security 2
@@ -47,28 +48,14 @@ up /etc/openvpn/update-resolv-conf
 down /etc/openvpn/update-resolv-conf
 ```
 
-CentOS 6, 7
+If your system uses `systemd-resolved`, install the `openvpn-systemd-resolved` package and add these lines instead:
 
 ```
 script-security 2
-up /usr/share/doc/openvpn-2.4.8/contrib/pull-resolv-conf/client.up
-down /usr/share/doc/openvpn-2.4.8/contrib/pull-resolv-conf/client.down
-```
-
-CentOS 8, Fedora 30, 31
-
-```
-script-security 2
-up /usr/share/doc/openvpn/contrib/pull-resolv-conf/client.up
-down /usr/share/doc/openvpn/contrib/pull-resolv-conf/client.down
-```
-
-Arch Linux
-
-```
-script-security 2
-up /usr/share/openvpn/contrib/pull-resolv-conf/client.up
-down /usr/share/openvpn/contrib/pull-resolv-conf/client.down
+up /etc/openvpn/update-systemd-resolved
+up-restart
+down /etc/openvpn/update-systemd-resolved
+down-pre
 ```
 
 ---
@@ -85,11 +72,56 @@ down /usr/share/openvpn/contrib/pull-resolv-conf/client.down
 
 ---
 
+**Q:** NetworkManager can't import my `.ovpn` file
+
+**A:** If the server was installed with `--auth-mode fingerprint`, its client files have no CA certificate. They use `peer-fingerprint` instead. NetworkManager's OpenVPN plugin needs a CA certificate and doesn't support `peer-fingerprint`, so it can't import these files.
+
+If you need NetworkManager, install the server with the default PKI mode. Otherwise, start the profile with `sudo openvpn --config client.ovpn`, or copy it to `/etc/openvpn/client/client.conf` and run `systemctl start openvpn-client@client`.
+
+---
+
+**Q:** Why are there no timestamps in my OpenVPN log file?
+
+**A:** The server logs to the systemd journal by default. `journalctl -u openvpn-server@server` shows the logs with timestamps. The service runs OpenVPN with `--suppress-timestamps`, so lines don't get a second timestamp in the journal.
+
+If you added `log` or `log-append` to `server.conf` to write a log file, remove `--suppress-timestamps` from the `ExecStart` line in `/etc/systemd/system/openvpn-server@.service`, then run:
+
+```bash
+systemctl daemon-reload
+systemctl restart openvpn-server@server
+```
+
+---
+
 **Q:** What sysctl and firewall changes are made by the script?
 
 **A:** If firewalld is active, the script uses `firewall-cmd --permanent` to configure scoped rich rules. If nftables is active, it creates `/etc/nftables/openvpn.nft`. Otherwise, iptables rules are saved at `/etc/iptables/add-openvpn-rules.sh` and `/etc/iptables/rm-openvpn-rules.sh`, managed by `/etc/systemd/system/iptables-openvpn.service`.
 
 Sysctl options are at `/etc/sysctl.d/99-openvpn.conf`
+
+---
+
+**Q:** I use nftables. Clients can't connect, or they connect but can't reach anything.
+
+**A:** The script adds its rules in separate tables (`inet openvpn`, `ip openvpn-nat` and `ip6 openvpn-nat`). In nftables, an `accept` only ends the chain it is in. If another table, such as your own `inet filter` table, drops packets in its `input` or `forward` chain, it still drops OpenVPN traffic.
+
+When a chain drops by default (`policy drop`), the script warns during installation and prints the rules to add. A chain that ends with a `drop` or `reject` rule has the same effect. Allow OpenVPN in that chain, for example with UDP port 1194:
+
+```nft
+chain input {
+    udp dport 1194 accept
+    iifname "tun*" accept
+    # ... your other rules
+}
+
+chain forward {
+    iifname "tun*" accept
+    oifname "tun*" ct state established,related accept
+    # ... your other rules
+}
+```
+
+Unlike an `accept`, a `drop` is final in nftables, so the script's access policy still applies to VPN traffic.
 
 ---
 

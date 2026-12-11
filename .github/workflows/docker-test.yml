@@ -22,31 +22,29 @@ jobs:
       fail-fast: false
       matrix:
         os:
-          - name: ubuntu-18.04
-            image: ubuntu:18.04
-          - name: ubuntu-20.04
-            image: ubuntu:20.04
           - name: ubuntu-22.04
             image: ubuntu:22.04
           - name: ubuntu-24.04
             image: ubuntu:24.04
             policy_e2e: deny
-          - name: ubuntu-25.10
-            image: ubuntu:25.10
-          - name: debian-11
-            image: debian:11
+          - name: ubuntu-26.04
+            image: ubuntu:26.04
+          - name: ubuntu-26.10
+            image: ubuntu:26.10
           - name: debian-12
             image: debian:12
+          - name: debian-13
+            image: debian:13
           - name: debian-sid
             image: debian:sid
           - name: centos-stream-9
             image: quay.io/centos/centos:stream9
           - name: centos-stream-10
             image: quay.io/centos/centos:stream10
-          - name: fedora-42
-            image: fedora:42
-          - name: fedora-43
-            image: fedora:43
+          - name: fedora-44
+            image: fedora:44
+          - name: fedora-45
+            image: fedora:45
           - name: rocky-8
             image: rockylinux/rockylinux:8
           - name: rocky-9
@@ -63,6 +61,8 @@ jobs:
             image: archlinux:latest
           - name: opensuse-leap-16.0
             image: opensuse/leap:16.0
+          - name: opensuse-leap-16.1
+            image: opensuse/leap:16.1
           - name: opensuse-tumbleweed
             image: opensuse/tumbleweed
           - name: oraclelinux-8
@@ -96,8 +96,8 @@ jobs:
               key_file: tls-auth.key
           # Test firewalld support on Fedora
           - os:
-              name: fedora-42-firewalld
-              image: fedora:42
+              name: fedora-45-firewalld
+              image: fedora:45
               enable_firewalld: true
               policy_e2e: deny
             tls:
@@ -106,10 +106,37 @@ jobs:
               key_file: tls-crypt-v2.key
           # Test nftables support on Debian
           - os:
-              name: debian-12-nftables
-              image: debian:12
+              name: debian-13-nftables
+              image: debian:13
               enable_nftables: true
               policy_e2e: deny
+            tls:
+              name: tls-crypt-v2
+              sig: crypt-v2
+              key_file: tls-crypt-v2.key
+          # TCP transport, which also uses DCO on Linux
+          - os:
+              name: debian-13-tcp
+              image: debian:13
+              protocol: tcp
+            tls:
+              name: tls-crypt-v2
+              sig: crypt-v2
+              key_file: tls-crypt-v2.key
+          # Ed25519 certificates with the oldest OpenSSL in the matrix (1.1.1)
+          - os:
+              name: rocky-8-ed25519
+              image: rockylinux/rockylinux:8
+              cert_type: ed25519
+            tls:
+              name: tls-crypt-v2
+              sig: crypt-v2
+              key_file: tls-crypt-v2.key
+          # Fedora's nftables service loads /etc/sysconfig/nftables.conf
+          - os:
+              name: fedora-44-nftables
+              image: fedora:44
+              enable_nftables: true
             tls:
               name: tls-crypt-v2
               sig: crypt-v2
@@ -145,8 +172,8 @@ jobs:
               sig: crypt-v2
               key_file: tls-crypt-v2.key
           - os:
-              name: fedora-42-firewalld-access-policy
-              image: fedora:42
+              name: fedora-45-firewalld-access-policy
+              image: fedora:45
               enable_firewalld: true
               route_internet: n
               client_to_client: y
@@ -157,8 +184,8 @@ jobs:
               sig: crypt-v2
               key_file: tls-crypt-v2.key
           - os:
-              name: debian-12-nftables-access-policy
-              image: debian:12
+              name: debian-13-nftables-access-policy
+              image: debian:13
               enable_nftables: true
               route_internet: n
               client_to_client: y
@@ -171,24 +198,44 @@ jobs:
 
     name: ${{ matrix.os.name }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
+      - name: Load the ovpn kernel module
+        # Containers share the runner's kernel. Loading ovpn lets OpenVPN 2.7
+        # servers use Data Channel Offload, like on a real server.
+        run: sudo modprobe ovpn
 
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # The image layers only hold test tooling. OpenVPN itself is installed by
+      # the script when the container starts, so caching doesn't hide changes
+      # in OpenVPN packages or repositories.
       - name: Build server image
-        run: |
-          docker build \
-            --build-arg BASE_IMAGE=${{ matrix.os.image }} \
-            --build-arg ENABLE_FIREWALLD=${{ matrix.os.enable_firewalld && 'y' || 'n' }} \
-            --build-arg ENABLE_NFTABLES=${{ matrix.os.enable_nftables && 'y' || 'n' }} \
-            -t openvpn-server \
-            -f test/Dockerfile.server .
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: test/Dockerfile.server
+          tags: openvpn-server
+          load: true
+          build-args: |
+            BASE_IMAGE=${{ matrix.os.image }}
+            ENABLE_FIREWALLD=${{ matrix.os.enable_firewalld && 'y' || 'n' }}
+            ENABLE_NFTABLES=${{ matrix.os.enable_nftables && 'y' || 'n' }}
+          cache-from: type=gha,scope=server-${{ matrix.os.image }}-${{ matrix.os.enable_firewalld && 'firewalld' || '' }}${{ matrix.os.enable_nftables && 'nftables' || '' }}
+          cache-to: type=gha,mode=max,scope=server-${{ matrix.os.image }}-${{ matrix.os.enable_firewalld && 'firewalld' || '' }}${{ matrix.os.enable_nftables && 'nftables' || '' }}
 
       - name: Build client image
-        run: docker build -t openvpn-client -f test/Dockerfile.client .
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: test/Dockerfile.client
+          tags: openvpn-client
+          load: true
+          cache-from: type=gha,scope=client
+          cache-to: type=gha,mode=max,scope=client
 
       - name: Create Docker network
         run: docker network create --subnet=172.28.0.0/24 vpn-test
@@ -231,6 +278,8 @@ jobs:
             -e AUTH_MODE=${{ matrix.os.auth_mode || 'pki' }} \
             -e ROUTE_INTERNET=${{ matrix.os.route_internet || 'y' }} \
             -e CLIENT_TO_CLIENT=${{ matrix.os.client_to_client || 'n' }} \
+            -e PROTOCOL=${{ matrix.os.protocol || 'udp' }} \
+            -e CERT_TYPE=${{ matrix.os.cert_type || 'ecdsa' }} \
             -e LOCAL_NETWORKS=${{ matrix.os.local_networks || '' }} \
             -e POLICY_E2E="$POLICY_E2E" \
             openvpn-server
@@ -362,9 +411,33 @@ jobs:
           docker logs openvpn-client
           exit 1
 
+      - name: Check server test result
+        # The server runs its own checks in openvpn-test.service. Some of them
+        # run after the client has finished, so wait for the service to end.
+        run: |
+          for _ in {1..60}; do
+            STATE="$(docker exec openvpn-server systemctl show -p ActiveState --value openvpn-test.service)"
+            RESULT="$(docker exec openvpn-server systemctl show -p Result --value openvpn-test.service)"
+            echo "openvpn-test.service: $STATE ($RESULT)"
+            if [ "$STATE" = "active" ] && [ "$RESULT" = "success" ]; then
+              exit 0
+            fi
+            if [ "$STATE" = "failed" ] || [ "$RESULT" != "success" ]; then
+              docker exec openvpn-server journalctl -u openvpn-test.service --no-pager -o cat | grep -E "^FAIL:" || true
+              exit 1
+            fi
+            sleep 2
+          done
+          echo "Timeout waiting for server tests"
+          exit 1
+
       - name: Show server logs
         if: always()
         run: docker logs openvpn-server 2>&1 || true
+
+      - name: Show server test results
+        if: always()
+        run: docker exec openvpn-server journalctl -u openvpn-test.service --no-pager -o cat 2>&1 | grep -E "^(PASS|FAIL|SKIP):" || true
 
       - name: Show systemd journal logs
         if: always()
@@ -377,6 +450,9 @@ jobs:
           echo ""
           echo "=== openvpn-server@server.service journal ==="
           docker exec openvpn-server journalctl -u openvpn-server@server.service --no-pager -n 50 2>&1 || true
+          echo ""
+          echo "=== unbound.service journal ==="
+          docker exec openvpn-server journalctl -u unbound.service --no-pager -n 100 2>&1 || true
 
       - name: Show install script log
         if: always()
@@ -389,11 +465,3 @@ jobs:
         run: |
           docker logs openvpn-client 2>&1 || true
           docker logs policy-peer 2>&1 || true
-
-      - name: Cleanup
-        if: always()
-        run: |
-          docker stop openvpn-server openvpn-client policy-peer policy-lan-target 2>/dev/null || true
-          docker rm openvpn-server openvpn-client policy-peer policy-lan-target 2>/dev/null || true
-          docker network rm vpn-test policy-lan 2>/dev/null || true
-          docker volume rm shared-config 2>/dev/null || true

@@ -5,6 +5,30 @@ echo "=== OpenVPN Server Container ==="
 
 /opt/test/interactive-install-routing.sh /opt/openvpn-install.sh
 /opt/test/local-network-detection.sh /opt/openvpn-install.sh
+if command -v apt-get >/dev/null; then
+	/opt/test/apt-lock-wait.sh /opt/openvpn-install.sh
+fi
+/opt/test/ipv6-router-advertisement.sh /opt/openvpn-install.sh
+if command -v nft >/dev/null; then
+	/opt/test/nftables-drop-warning.sh /opt/openvpn-install.sh
+fi
+
+# With VERBOSE=1, run_cmd pipes the command's output through tee. It must still
+# return the command's exit status, not tee's.
+if VERBOSE=1 LOG_FILE=/tmp/run-cmd-test.log FORCE_COLOR=0 OUTPUT_FORMAT=table \
+	bash -c 'source /opt/openvpn-install.sh; run_cmd "Running false" false' >/dev/null 2>&1; then
+	echo "FAIL: run_cmd reported success for a failing command with VERBOSE=1"
+	exit 1
+fi
+echo "PASS: run_cmd reports command failures with VERBOSE=1"
+
+# Put the public interface in a zone other than the default one, so the test
+# fails if the installer opens the OpenVPN port in the default zone.
+if systemctl is-active --quiet firewalld; then
+	PUBLIC_IFACE=$(ip -4 route show default | awk '{ for (i = 1; i <= NF; i++) if ($i == "dev") { print $(i + 1); exit } }')
+	firewall-cmd --permanent --zone=work --change-interface="$PUBLIC_IFACE" >/dev/null
+	firewall-cmd --reload >/dev/null
+fi
 
 # Create TUN device if it doesn't exist
 if [ ! -c /dev/net/tun ]; then
@@ -43,7 +67,7 @@ wait_for_file() {
 	local description="$2"
 	local timeout="${3:-$WAIT_TIMEOUT_SIGNAL}"
 
-	wait_until "$description" "$timeout" 2 test -f "$path"
+	wait_until "$description" "$timeout" 1 test -f "$path"
 }
 
 # Configuration for install
@@ -79,6 +103,10 @@ export VPN_GATEWAY
 # Access policy configuration
 ROUTE_INTERNET="${ROUTE_INTERNET:-y}"
 CLIENT_TO_CLIENT="${CLIENT_TO_CLIENT:-n}"
+# PROTOCOL: udp or tcp
+PROTOCOL="${PROTOCOL:-udp}"
+# CERT_TYPE: ecdsa, ed25519 or rsa
+CERT_TYPE="${CERT_TYPE:-ecdsa}"
 LOCAL_NETWORKS="${LOCAL_NETWORKS:-}"
 POLICY_E2E="${POLICY_E2E:-}"
 
@@ -115,6 +143,8 @@ INSTALL_CMD+=(--dns unbound)
 INSTALL_CMD+=(--subnet-ipv4 "$VPN_SUBNET_IPV4")
 INSTALL_CMD+=(--mtu 1400)
 INSTALL_CMD+=(--client testclient)
+INSTALL_CMD+=(--protocol "$PROTOCOL")
+INSTALL_CMD+=(--cert-type "$CERT_TYPE")
 
 if [ "$ROUTE_INTERNET" = "n" ]; then
 	INSTALL_CMD+=(--no-route-internet)
@@ -186,6 +216,30 @@ if [ "$INSTALL_EXIT_CODE" -ne 0 ]; then
 	exit 1
 fi
 
+# The Debian and Ubuntu images don't include iptables, so the installer must
+# add it for the iptables backend and leave it out for firewalld and nftables.
+if command -v dpkg-query >/dev/null; then
+	if systemctl is-active --quiet firewalld || systemctl is-active --quiet nftables; then
+		if dpkg-query -W -f='${db:Status-Abbrev}' iptables 2>/dev/null | grep -q '^ii'; then
+			echo "FAIL: iptables was installed although $(systemctl is-active --quiet firewalld && echo firewalld || echo nftables) is active"
+			exit 1
+		fi
+	elif ! command -v iptables >/dev/null; then
+		echo "FAIL: iptables was not installed for the iptables backend"
+		exit 1
+	fi
+	echo "PASS: iptables is installed only for the iptables backend"
+fi
+
+if [ "$CERT_TYPE" = "ed25519" ]; then
+	if sed -n "/<cert>/,/<\/cert>/p" /root/testclient.ovpn | sed "1d;\$d" | openssl x509 -noout -text | grep -q "Public Key Algorithm: ED25519"; then
+		echo "PASS: Client certificate uses an Ed25519 key"
+	else
+		echo "FAIL: Client certificate does not use an Ed25519 key"
+		exit 1
+	fi
+fi
+
 # Verify all expected files were created
 echo "Verifying installation..."
 MISSING_FILES=0
@@ -199,7 +253,6 @@ if [ "$AUTH_MODE" = "pki" ]; then
 	# PKI mode requires CA and CRL files
 	REQUIRED_FILES+=(
 		/etc/openvpn/server/ca.crt
-		/etc/openvpn/server/ca.key
 		/etc/openvpn/server/crl.pem
 		/etc/openvpn/server/easy-rsa/pki/ca.crt
 	)
@@ -209,6 +262,34 @@ else
 		/etc/openvpn/server/server-fingerprint
 	)
 fi
+# The script changes directory during install. The whole install must still
+# be logged to the file in the directory it was started from.
+if ! grep -q "\[CMD\] systemctl enable openvpn-server@server" /root/openvpn-install.log; then
+	echo "FAIL: /root/openvpn-install.log is missing the end of the install"
+	tail -5 /root/openvpn-install.log || true
+	exit 1
+fi
+if [ -e /etc/openvpn/server/easy-rsa/openvpn-install.log ]; then
+	echo "FAIL: Part of the install was logged to /etc/openvpn/server/easy-rsa/openvpn-install.log"
+	exit 1
+fi
+echo "PASS: The whole install is logged to /root/openvpn-install.log"
+# The .ovpn file contains the client's private key
+if [ "$(stat -c %a /root/testclient.ovpn)" != "600" ]; then
+	echo "FAIL: /root/testclient.ovpn should have mode 600, got $(stat -c %a /root/testclient.ovpn)"
+	exit 1
+fi
+echo "PASS: Client config is readable only by its owner"
+# OpenVPN doesn't need the CA private key, so it must stay in the PKI directory
+if [ -e /etc/openvpn/server/ca.key ]; then
+	echo "FAIL: CA private key was copied to /etc/openvpn/server"
+	exit 1
+fi
+if [ "$AUTH_MODE" = "pki" ] && [ "$(stat -c %U /etc/openvpn/server/easy-rsa/pki/private/ca.key)" != "root" ]; then
+	echo "FAIL: CA private key should be owned by root"
+	exit 1
+fi
+echo "PASS: CA private key stays in the root-owned PKI directory"
 # Only check for iptables script if firewalld and nftables are not active
 if ! systemctl is-active --quiet firewalld && ! systemctl is-active --quiet nftables; then
 	REQUIRED_FILES+=(/etc/iptables/add-openvpn-rules.sh)
@@ -686,9 +767,6 @@ for i in $(seq 1 30); do
 	sleep 1
 done
 
-# Allow routing to stabilize after renewal restart
-sleep 3
-
 cp /root/testclient.ovpn /shared/client.ovpn
 sed -i 's/^remote .*/remote openvpn-server 1194/' /shared/client.ovpn
 touch /shared/renewal-config-ready
@@ -816,11 +894,15 @@ if systemctl is-active --quiet firewalld; then
 		echo "FAIL: firewalld zone-wide masquerade should not be enabled"
 		exit 1
 	fi
-	if firewall-cmd --list-ports | grep -q "1194/udp"; then
-		echo "PASS: OpenVPN port is open in firewalld"
+	if firewall-cmd --zone=work --query-port=1194/udp >/dev/null; then
+		echo "PASS: OpenVPN port is open in the public interface's firewalld zone"
 	else
-		echo "FAIL: OpenVPN port not found in firewalld"
-		firewall-cmd --list-ports
+		echo "FAIL: OpenVPN port not found in firewalld zone work"
+		firewall-cmd --zone=work --list-ports
+		exit 1
+	fi
+	if firewall-cmd --query-port=1194/udp >/dev/null; then
+		echo "FAIL: OpenVPN port was also opened in firewalld's default zone"
 		exit 1
 	fi
 elif systemctl is-active --quiet nftables; then
@@ -860,40 +942,48 @@ elif systemctl is-active --quiet nftables; then
 		echo "FAIL: nftables split-tunnel default drop is missing"
 		exit 1
 	fi
-	# Verify include in nftables.conf
-	if grep -q 'include.*/etc/nftables/openvpn.nft' /etc/nftables.conf; then
-		echo "PASS: OpenVPN rules included in nftables.conf"
+	# The rules must be in the file that nftables.service loads at boot
+	NFTABLES_CONF=$(systemctl show -p ExecStart --value nftables | grep -oE -- '-f [^ ;]+' | tail -n 1 | cut -d' ' -f2)
+	if grep -q 'include.*/etc/nftables/openvpn.nft' "$NFTABLES_CONF"; then
+		echo "PASS: OpenVPN rules included in $NFTABLES_CONF"
 	else
-		echo "FAIL: OpenVPN rules not included in nftables.conf"
-		cat /etc/nftables.conf 2>&1 || true
+		echo "FAIL: OpenVPN rules not included in ${NFTABLES_CONF:-the nftables.service config}"
+		systemctl show -p ExecStart --value nftables
+		cat "$NFTABLES_CONF" 2>&1 || true
 		exit 1
 	fi
 else
 	echo "iptables mode, checking policy rules..."
+	# Match the rule scripts, which use iptables-nft when legacy iptables
+	# is not available in the kernel.
+	IPTABLES=iptables
+	if ! iptables -nL INPUT >/dev/null 2>&1 && command -v iptables-nft >/dev/null; then
+		IPTABLES=iptables-nft
+	fi
 	if [ "$ROUTE_INTERNET" = "y" ] || [ -n "$LOCAL_NETWORKS" ]; then
 		for _ in $(seq 1 10); do
-			iptables -t nat -L POSTROUTING -n | grep -q "$VPN_SUBNET_IPV4" && break
+			"$IPTABLES" -t nat -L POSTROUTING -n | grep -q "$VPN_SUBNET_IPV4" && break
 			sleep 1
 		done
-		if ! iptables -t nat -L POSTROUTING -n | grep -q "$VPN_SUBNET_IPV4"; then
+		if ! "$IPTABLES" -t nat -L POSTROUTING -n | grep -q "$VPN_SUBNET_IPV4"; then
 			echo "FAIL: Expected scoped NAT rule was not found"
-			iptables -t nat -L POSTROUTING -n -v
+			"$IPTABLES" -t nat -L POSTROUTING -n -v
 			exit 1
 		fi
 	fi
 	if [ "$ROUTE_INTERNET" = "y" ]; then
-		if iptables -S OPENVPN_INSTALL_FORWARD | grep -q -- "-d 10.0.0.0/8 -j REJECT"; then
+		if "$IPTABLES" -S OPENVPN_INSTALL_FORWARD | grep -q -- "-d 10.0.0.0/8 -j REJECT"; then
 			echo "PASS: iptables private-network isolation is configured"
 		else
 			echo "FAIL: iptables private-network isolation is missing"
-			iptables -S OPENVPN_INSTALL_FORWARD
+			"$IPTABLES" -S OPENVPN_INSTALL_FORWARD
 			exit 1
 		fi
-	elif ! iptables -S OPENVPN_INSTALL_FORWARD | grep -q -- "-A OPENVPN_INSTALL_FORWARD -j REJECT"; then
+	elif ! "$IPTABLES" -S OPENVPN_INSTALL_FORWARD | grep -q -- "-A OPENVPN_INSTALL_FORWARD -j REJECT"; then
 		echo "FAIL: iptables split-tunnel default reject is missing"
 		exit 1
 	fi
-	if [ "$CLIENT_TO_CLIENT" = "y" ] && ! iptables -S OPENVPN_INSTALL_FORWARD | grep -q -- "-d $VPN_SUBNET_IPV4/24 -j ACCEPT"; then
+	if [ "$CLIENT_TO_CLIENT" = "y" ] && ! "$IPTABLES" -S OPENVPN_INSTALL_FORWARD | grep -q -- "-d $VPN_SUBNET_IPV4/24 -j ACCEPT"; then
 		echo "FAIL: iptables client-to-client allow rule is missing"
 		exit 1
 	fi
@@ -942,10 +1032,6 @@ if [ "$TUN_READY" = false ]; then
 	exit 1
 fi
 
-# Allow routing tables to stabilize
-echo "Allowing routing to stabilize..."
-sleep 3
-
 # =====================================================
 # Test certificate revocation functionality
 # =====================================================
@@ -956,7 +1042,15 @@ echo "=== Testing Certificate Revocation ==="
 REVOKE_CLIENT="revoketest"
 echo "Creating client '$REVOKE_CLIENT' for revocation testing..."
 REVOKE_CREATE_OUTPUT="/tmp/revoke-create-output.log"
+# A symlink at the output path must be replaced, not followed
+echo "untouched" >/root/symlink-target
+ln -sf /root/symlink-target "/root/$REVOKE_CLIENT.ovpn"
 (bash /opt/openvpn-install.sh client add "$REVOKE_CLIENT" --cert-days 3650) 2>&1 | tee "$REVOKE_CREATE_OUTPUT" || true
+if [ -L "/root/$REVOKE_CLIENT.ovpn" ] || [ "$(cat /root/symlink-target)" != "untouched" ]; then
+	echo "FAIL: Client config was written through a symlink"
+	exit 1
+fi
+echo "PASS: Client config replaces a symlink instead of following it"
 
 if [ -f "/root/$REVOKE_CLIENT.ovpn" ]; then
 	echo "PASS: Client '$REVOKE_CLIENT' created successfully"
@@ -978,6 +1072,49 @@ touch /shared/revoke-client-config-ready
 echo "Waiting for client to connect with '$REVOKE_CLIENT' certificate..."
 wait_for_file /shared/revoke-client-connected "revoke test client connection" "$WAIT_TIMEOUT_CONNECT"
 echo "PASS: Client connected with '$REVOKE_CLIENT' certificate"
+
+# =====================================================
+# Test data channel offload and key exchange
+# =====================================================
+echo ""
+echo "=== Testing DCO and Key Exchange ==="
+
+# The installer's DCO message must match what OpenVPN does. With DCO, tun0
+# is an ovpn device instead of a tun device.
+if ip -d link show tun0 | grep -qw ovpn; then
+	DCO_IN_USE=y
+else
+	DCO_IN_USE=n
+fi
+if grep -q "DCO) is available and will be used" "$INSTALL_OUTPUT" && [ "$DCO_IN_USE" = "n" ]; then
+	echo "FAIL: Installer reported DCO as available, but OpenVPN does not use it"
+	journalctl -u openvpn-server@server --no-pager | grep -iE "dco|setpcap" || true
+	exit 1
+fi
+if grep -q "DCO) is not available" "$INSTALL_OUTPUT" && [ "$DCO_IN_USE" = "y" ]; then
+	echo "FAIL: Installer reported DCO as unavailable, but OpenVPN uses it"
+	exit 1
+fi
+echo "PASS: DCO detection matches OpenVPN (DCO in use: $DCO_IN_USE)"
+
+# OpenVPN 2.7 logs the negotiated group as "key agreement: <group>". When the
+# server's OpenSSL is 3.5+, it must pick the hybrid post-quantum group,
+# because the Ubuntu 26.04 test client offers it.
+NEGOTIATED_GROUP=$(journalctl -u openvpn-server@server --no-pager | grep -o "key agreement: [^ ,]*" | tail -1 | cut -d' ' -f3)
+SERVER_OPENSSL=$(openvpn --version | sed -n 's/^library versions: OpenSSL \([0-9.]*\).*/\1/p')
+if [ -z "$NEGOTIATED_GROUP" ]; then
+	echo "SKIP: OpenVPN $(openvpn --version | head -1 | awk '{print $2}') does not log the key agreement group"
+elif [ -n "$SERVER_OPENSSL" ] && [ "$(printf '%s\n' 3.5 "$SERVER_OPENSSL" | sort -V | head -1)" = "3.5" ]; then
+	if [ "$NEGOTIATED_GROUP" = "X25519MLKEM768" ]; then
+		echo "PASS: Key exchange uses X25519MLKEM768 with OpenSSL $SERVER_OPENSSL"
+	else
+		echo "FAIL: Expected X25519MLKEM768 with OpenSSL $SERVER_OPENSSL, got $NEGOTIATED_GROUP"
+		grep "^tls-groups" /etc/openvpn/server/server.conf
+		exit 1
+	fi
+else
+	echo "PASS: Key exchange uses $NEGOTIATED_GROUP with OpenSSL ${SERVER_OPENSSL:-unknown}"
+fi
 
 # =====================================================
 # Test server status command
@@ -1015,10 +1152,27 @@ fi
 
 echo "=== Server Status Tests PASSED ==="
 
+# Another user's .ovpn file with the same name, which revoke must keep
+mkdir -p /home/otheruser
+printf 'client\nremote vpn.example.com 1194\n' >"/home/otheruser/$REVOKE_CLIENT.ovpn"
+
 # Now revoke the certificate (this should auto-disconnect the client via management interface)
 echo "Revoking certificate for '$REVOKE_CLIENT' (should auto-disconnect client)..."
 REVOKE_OUTPUT="/tmp/revoke-output.log"
 (bash /opt/openvpn-install.sh client revoke "$REVOKE_CLIENT" --force) 2>&1 | tee "$REVOKE_OUTPUT" || true
+
+if [ -e "/root/$REVOKE_CLIENT.ovpn" ]; then
+	echo "FAIL: Revoke kept the generated /root/$REVOKE_CLIENT.ovpn"
+	exit 1
+fi
+echo "PASS: Revoke removed the generated client config"
+if [ -f "/home/otheruser/$REVOKE_CLIENT.ovpn" ]; then
+	echo "PASS: Revoke kept another .ovpn file with the same name"
+	rm -rf /home/otheruser
+else
+	echo "FAIL: Revoke removed /home/otheruser/$REVOKE_CLIENT.ovpn, which it did not generate"
+	exit 1
+fi
 
 if grep -q "Certificate for client $REVOKE_CLIENT revoked" "$REVOKE_OUTPUT"; then
 	echo "PASS: Certificate for '$REVOKE_CLIENT' revoked successfully"
@@ -1271,7 +1425,11 @@ else
 fi
 
 # Verify the log file doesn't contain the passphrase
-if [ -f /opt/openvpn-install.log ] && grep -q "$TEST_PASSPHRASE" /opt/openvpn-install.log; then
+if [ ! -s /root/openvpn-install.log ]; then
+	echo "FAIL: Log file /root/openvpn-install.log is missing or empty"
+	exit 1
+fi
+if grep -q "$TEST_PASSPHRASE" /root/openvpn-install.log; then
 	echo "FAIL: Passphrase was leaked in log file!"
 	exit 1
 else
@@ -1328,8 +1486,8 @@ fi
 
 # Test that we can communicate with the management interface
 echo "Testing management interface communication..."
-MGMT_STATUS=$(echo "status" | socat - UNIX-CONNECT:"$MGMT_SOCKET" 2>&1 | head -20)
-if echo "$MGMT_STATUS" | grep -q "CLIENT LIST"; then
+MGMT_STATUS=$(echo "status 2" | socat - UNIX-CONNECT:"$MGMT_SOCKET" 2>&1 | head -20)
+if echo "$MGMT_STATUS" | grep -q "^HEADER,CLIENT_LIST"; then
 	echo "PASS: Management interface is responsive"
 	echo "Status output:"
 	echo "$MGMT_STATUS"
@@ -1341,10 +1499,47 @@ fi
 
 echo "=== Management Interface Tests PASSED ==="
 
+# =====================================================
+# Test uninstall (last, the client has finished)
+# =====================================================
+echo ""
+echo "=== Testing Uninstall ==="
+
+# A .ovpn file that the installer did not generate must stay
+printf 'client\nremote vpn.example.com 1194\n' >/root/other-provider.ovpn
+
+# Without a terminal, a forced uninstall must not wait for an answer
+UNINSTALL_OUTPUT="/tmp/uninstall-output.log"
+if timeout 300 bash /opt/openvpn-install.sh uninstall --force </dev/null >"$UNINSTALL_OUTPUT" 2>&1; then
+	echo "PASS: uninstall --force finished without a terminal"
+else
+	echo "FAIL: uninstall --force failed or did not finish"
+	tail -30 "$UNINSTALL_OUTPUT"
+	exit 1
+fi
+
+if [ -e /etc/openvpn/server ] || systemctl is-active --quiet openvpn-server@server; then
+	echo "FAIL: OpenVPN is still installed or running after uninstall"
+	exit 1
+fi
+echo "PASS: OpenVPN server removed"
+
+if [ -e /root/testclient.ovpn ]; then
+	echo "FAIL: uninstall kept the generated /root/testclient.ovpn"
+	exit 1
+fi
+if [ ! -f /root/other-provider.ovpn ]; then
+	echo "FAIL: uninstall removed /root/other-provider.ovpn, which it did not generate"
+	exit 1
+fi
+echo "PASS: uninstall removed only the generated client configs"
+
+# The installer installed Unbound in this container, so --force removes it
+if command -v unbound >/dev/null || [ -e /etc/unbound ]; then
+	echo "FAIL: uninstall --force kept the Unbound package that the installer installed"
+	exit 1
+fi
+echo "PASS: uninstall --force removed Unbound"
+
 echo ""
 echo "=== All Tests PASSED ==="
-
-# Server tests complete - systemd keeps the container running via /sbin/init
-# OpenVPN service (openvpn-server@server) continues independently
-echo "Server tests complete. Container will remain running via systemd."
-echo "OpenVPN is managed by: systemctl status openvpn-server@server"

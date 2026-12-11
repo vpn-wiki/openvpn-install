@@ -18,7 +18,7 @@ ENV ENABLE_NFTABLES=${ENABLE_NFTABLES}
 # Note: socat is installed by openvpn-install.sh during OpenVPN installation
 RUN if command -v apt-get >/dev/null; then \
         apt-get update && apt-get install -y --no-install-recommends \
-            iproute2 iptables curl procps systemd systemd-sysv dnsutils jq \
+            iproute2 curl procps systemd systemd-sysv dnsutils jq \
         && if [ "$ENABLE_NFTABLES" = "y" ]; then apt-get install -y --no-install-recommends nftables; fi \
         && rm -rf /var/lib/apt/lists/*; \
     elif command -v dnf >/dev/null; then \
@@ -45,6 +45,17 @@ RUN if command -v apt-get >/dev/null; then \
         && zypper clean -a; \
     fi
 
+# Download packages in parallel when the installer runs dnf.
+# Skip kmod-ovpn: the container runs on the host kernel, so building the
+# DCO module with DKMS and regenerating the initramfs is wasted time.
+RUN if [ -f /etc/dnf/dnf.conf ]; then \
+        printf '%s\n' "max_parallel_downloads=10" "excludepkgs=kmod-ovpn" >> /etc/dnf/dnf.conf; \
+    fi
+
+# Nothing configures systemd-networkd in the container, so its wait-online
+# service would delay network-online.target (and OpenVPN) by 2 minutes
+RUN systemctl mask systemd-networkd-wait-online.service
+
 # Enable firewalld if requested (must be done after systemd is available)
 RUN if [ "$ENABLE_FIREWALLD" = "y" ] && command -v firewall-cmd >/dev/null; then \
         systemctl enable firewalld; \
@@ -52,10 +63,19 @@ RUN if [ "$ENABLE_FIREWALLD" = "y" ] && command -v firewall-cmd >/dev/null; then
 
 # Enable nftables if requested (must be done after systemd is available)
 # Use empty nftables.conf - do NOT flush ruleset as it removes Docker's networking rules
+# Fedora and RHEL flush the ruleset in the unit itself, so load the same
+# config file without the flush there
 RUN if [ "$ENABLE_NFTABLES" = "y" ] && command -v nft >/dev/null; then \
         systemctl enable nftables; \
         mkdir -p /etc/nftables; \
         echo '#!/usr/sbin/nft -f' > /etc/nftables.conf; \
+        if [ -f /etc/sysconfig/nftables.conf ]; then \
+            mkdir -p /etc/systemd/system/nftables.service.d; \
+            printf '%s\n' '[Service]' \
+                'ExecStart=' 'ExecStart=/usr/sbin/nft -f /etc/sysconfig/nftables.conf' \
+                'ExecReload=' 'ExecReload=/usr/sbin/nft -f /etc/sysconfig/nftables.conf' \
+                > /etc/systemd/system/nftables.service.d/no-flush.conf; \
+        fi; \
     fi
 
 # Create TUN device (will be mounted at runtime)
@@ -70,19 +90,22 @@ COPY test/server-entrypoint.sh /entrypoint.sh
 COPY test/validate-output.sh /opt/test/validate-output.sh
 COPY test/interactive-install-routing.sh /opt/test/interactive-install-routing.sh
 COPY test/local-network-detection.sh /opt/test/local-network-detection.sh
-RUN chmod +x /entrypoint.sh /opt/test/validate-output.sh /opt/test/interactive-install-routing.sh /opt/test/local-network-detection.sh
+COPY test/apt-lock-wait.sh /opt/test/apt-lock-wait.sh
+COPY test/ipv6-router-advertisement.sh /opt/test/ipv6-router-advertisement.sh
+COPY test/nftables-drop-warning.sh /opt/test/nftables-drop-warning.sh
+RUN chmod +x /entrypoint.sh /opt/test/validate-output.sh /opt/test/interactive-install-routing.sh /opt/test/local-network-detection.sh /opt/test/ipv6-router-advertisement.sh /opt/test/apt-lock-wait.sh /opt/test/nftables-drop-warning.sh
 
 # Create systemd service for the test script
 # PassEnvironment passes Docker env vars (-e) from PID 1 to the service
 RUN printf '%s\n' \
     '[Unit]' \
     'Description=OpenVPN Installation Test' \
-    'After=network.target' \
+    'After=network.target firewalld.service nftables.service' \
     '' \
     '[Service]' \
     'Type=oneshot' \
     'Environment=HOME=/root' \
-    'PassEnvironment=AUTH_MODE TLS_SIG TLS_KEY_FILE TLS_VERSION_MIN TLS13_CIPHERSUITES CLIENT_IPV6 VPN_SUBNET_IPV6 ROUTE_INTERNET CLIENT_TO_CLIENT LOCAL_NETWORKS POLICY_E2E WAIT_TIMEOUT_SIGNAL WAIT_TIMEOUT_CONNECT WAIT_TIMEOUT_REVOKE' \
+    'PassEnvironment=AUTH_MODE TLS_SIG TLS_KEY_FILE PROTOCOL CERT_TYPE TLS_VERSION_MIN TLS13_CIPHERSUITES CLIENT_IPV6 VPN_SUBNET_IPV6 ROUTE_INTERNET CLIENT_TO_CLIENT LOCAL_NETWORKS POLICY_E2E WAIT_TIMEOUT_SIGNAL WAIT_TIMEOUT_CONNECT WAIT_TIMEOUT_REVOKE' \
     'WorkingDirectory=/root' \
     'ExecStart=/entrypoint.sh' \
     'RemainAfterExit=yes' \

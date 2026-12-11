@@ -9,8 +9,8 @@
 # Configuration constants
 readonly DEFAULT_CERT_VALIDITY_DURATION_DAYS=3650 # 10 years
 readonly DEFAULT_CRL_VALIDITY_DURATION_DAYS=5475  # 15 years
-readonly EASYRSA_VERSION="3.2.6"
-readonly EASYRSA_SHA256="c2572990ce91112eef8d1b8e4a3b58790da95b68501785c621f69121dfbd22d7"
+readonly EASYRSA_VERSION="3.2.7"
+readonly EASYRSA_SHA256="308743bc9fe871b902d47dbe98d749daff3a05b27531684f02625ce7208d4598"
 
 # =============================================================================
 # Logging Configuration
@@ -20,6 +20,11 @@ readonly EASYRSA_SHA256="c2572990ce91112eef8d1b8e4a3b58790da95b68501785c621f6912
 # Set LOG_FILE="" to disable file logging
 VERBOSE=${VERBOSE:-0}
 LOG_FILE=${LOG_FILE:-openvpn-install.log}
+# The script changes directory during installation, so resolve a relative
+# log path now to keep every line in the same file.
+if [[ -n $LOG_FILE && $LOG_FILE != /* ]]; then
+	LOG_FILE="$PWD/$LOG_FILE"
+fi
 OUTPUT_FORMAT=${OUTPUT_FORMAT:-table} # table or json - json suppresses log output
 
 # Color definitions (disabled if not a terminal, unless FORCE_COLOR=1).
@@ -130,11 +135,15 @@ run_cmd() {
 	# Display the command being run
 	echo -e "${COLOR_DIM}> $*${COLOR_RESET}"
 	_log_to_file "[CMD] $*"
+	local ret
 	if [[ $VERBOSE -eq 1 ]]; then
 		if [[ -n "$LOG_FILE" ]]; then
 			"$@" 2>&1 | tee -a "$LOG_FILE"
+			# Use the command's exit status, not tee's
+			ret=${PIPESTATUS[0]}
 		else
 			"$@"
+			ret=$?
 		fi
 	else
 		if [[ -n "$LOG_FILE" ]]; then
@@ -142,14 +151,14 @@ run_cmd() {
 		else
 			"$@" >/dev/null 2>&1
 		fi
+		ret=$?
 	fi
-	local ret=$?
 	if [[ $ret -eq 0 ]]; then
 		log_debug "$desc completed successfully"
 	else
 		log_error "$desc failed with exit code $ret"
 	fi
-	return $ret
+	return "$ret"
 }
 
 # Run a command that must succeed, exit on failure
@@ -160,6 +169,37 @@ run_cmd_fatal() {
 	if ! run_cmd "$desc" "$@"; then
 		log_fatal "$desc failed"
 	fi
+}
+
+# On a fresh server, cloud-init or unattended-upgrades may still be using apt.
+# apt-get install and remove wait for the dpkg lock with DPkg::Lock::Timeout.
+# apt-get update fails at once when another process holds the package lists
+# lock, so waitForApt runs before it.
+APT_LOCK_TIMEOUT=300
+
+# Succeeds while a process holds an fcntl lock on the file, as apt and dpkg do.
+# /proc/locks lists these locks by inode, so this needs no extra tools.
+isFileLocked() {
+	local inode
+	inode=$(stat -c %i "$1" 2>/dev/null) || return 1
+	# Fields: "1: POSIX ADVISORY WRITE <pid> <major>:<minor>:<inode> <start> <end>".
+	# Lines with "->" are processes waiting for the lock.
+	awk -v inode="$inode" '$2 != "->" { split($6, id, ":"); if (id[3] == inode) found = 1 } END { exit !found }' /proc/locks
+}
+
+waitForApt() {
+	local waited=0
+	while isFileLocked /var/lib/apt/lists/lock || isFileLocked /var/lib/dpkg/lock-frontend; do
+		if ((waited >= APT_LOCK_TIMEOUT)); then
+			log_warn "Another process still holds the apt lock after ${APT_LOCK_TIMEOUT}s, continuing anyway"
+			return
+		fi
+		if ((waited == 0)); then
+			log_info "Waiting for another package manager (such as cloud-init or unattended-upgrades) to finish..."
+		fi
+		sleep 5
+		waited=$((waited + 5))
+	done
 }
 
 # =============================================================================
@@ -226,7 +266,7 @@ show_install_help() {
 		DNS Options:
 			--dns <provider>      DNS provider (default: cloudflare)
 				Providers: system, unbound, cloudflare, quad9, quad9-uncensored,
-				fdn, dnswatch, opendns, google, yandex, adguard, nextdns, custom
+				opendns, google, yandex, adguard, nextdns, custom
 			--dns-primary <ip>    Custom primary DNS (requires --dns custom)
 			--dns-secondary <ip>  Custom secondary DNS (optional)
 
@@ -234,7 +274,7 @@ show_install_help() {
 			--cipher <cipher>     Data channel cipher (default: AES-128-GCM)
 				Ciphers: AES-128-GCM, AES-192-GCM, AES-256-GCM, AES-128-CBC,
 				AES-192-CBC, AES-256-CBC, CHACHA20-POLY1305
-			--cert-type <type>    Certificate type: ecdsa or rsa (default: ecdsa)
+			--cert-type <type>    Certificate type: ecdsa, ed25519 or rsa (default: ecdsa)
 			--cert-curve <curve>  ECDSA curve (default: prime256v1)
 				Curves: prime256v1, secp384r1, secp521r1
 			--rsa-bits <size>     RSA key size: 2048, 3072, 4096 (default: 2048)
@@ -242,7 +282,8 @@ show_install_help() {
 			--tls-version-min <ver>  Minimum TLS version: 1.2 or 1.3 (default: 1.2)
 			--tls-ciphersuites <list>  TLS 1.3 cipher suites, colon-separated
 			--tls-groups <list>   Key exchange groups, colon-separated
-				(default: X25519:prime256v1:secp384r1:secp521r1)
+				(default: X25519:prime256v1:secp384r1:secp521r1,
+				with X25519MLKEM768 first on OpenSSL 3.5+)
 			--hmac <alg>          HMAC algorithm: SHA256, SHA384, SHA512 (default: SHA256)
 			--tls-sig <mode>      TLS mode: crypt-v2, crypt, auth (default: crypt-v2)
 			--auth-mode <mode>    Auth mode: pki, fingerprint (default: pki)
@@ -273,7 +314,7 @@ show_uninstall_help() {
 		Usage: $SCRIPT_NAME uninstall [options]
 
 		Options:
-			-f, --force   Skip confirmation prompt
+			-f, --force   Skip confirmation prompts (removes Unbound only if the installer installed it)
 
 		Examples:
 			$SCRIPT_NAME uninstall
@@ -433,8 +474,11 @@ requireNoOpenVPN() {
 # Parse DNS provider string to DNS number
 parse_dns_provider() {
 	case "$1" in
-	system | unbound | cloudflare | quad9 | quad9-uncensored | fdn | dnswatch | opendns | google | yandex | adguard | nextdns | custom)
+	system | unbound | cloudflare | quad9 | quad9-uncensored | opendns | google | yandex | adguard | nextdns | custom)
 		DNS="$1"
+		;;
+	fdn | dnswatch)
+		log_fatal "The $1 DNS provider was removed: its resolvers no longer serve the public reliably. See '$SCRIPT_NAME install --help' for valid providers."
 		;;
 	*) log_fatal "Invalid DNS provider: $1. See '$SCRIPT_NAME install --help' for valid providers." ;;
 	esac
@@ -465,13 +509,13 @@ parse_curve() {
 readonly PROTOCOLS=("udp" "tcp")
 
 # DNS providers (use string names)
-readonly DNS_PROVIDERS=("system" "unbound" "cloudflare" "quad9" "quad9-uncensored" "fdn" "dnswatch" "opendns" "google" "yandex" "adguard" "nextdns" "custom")
+readonly DNS_PROVIDERS=("system" "unbound" "cloudflare" "quad9" "quad9-uncensored" "opendns" "google" "yandex" "adguard" "nextdns" "custom")
 
 # Cipher options
 readonly CIPHERS=("AES-128-GCM" "AES-192-GCM" "AES-256-GCM" "AES-128-CBC" "AES-192-CBC" "AES-256-CBC" "CHACHA20-POLY1305")
 
 # Certificate types (use strings)
-readonly CERT_TYPES=("ecdsa" "rsa")
+readonly CERT_TYPES=("ecdsa" "ed25519" "rsa")
 
 # ECDSA curves
 readonly CERT_CURVES=("prime256v1" "secp384r1" "secp521r1")
@@ -501,6 +545,7 @@ readonly TLS13_OPTIONS=("all" "aes-256-only" "aes-128-only" "chacha20-only")
 
 # TLS groups options
 readonly TLS_GROUPS_OPTIONS=("all" "x25519-only" "nist-only")
+readonly DEFAULT_TLS_GROUPS="X25519:prime256v1:secp384r1:secp521r1"
 
 # =============================================================================
 # Set Installation Defaults
@@ -532,14 +577,14 @@ set_installation_defaults() {
 	RSA_KEY_SIZE="${RSA_KEY_SIZE:-2048}"
 	TLS_VERSION_MIN="${TLS_VERSION_MIN:-1.2}"
 	TLS13_CIPHERSUITES="${TLS13_CIPHERSUITES:-TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256}"
-	TLS_GROUPS="${TLS_GROUPS:-X25519:prime256v1:secp384r1:secp521r1}"
+	TLS_GROUPS="${TLS_GROUPS:-$DEFAULT_TLS_GROUPS}"
 	HMAC_ALG="${HMAC_ALG:-SHA256}"
 	TLS_SIG="${TLS_SIG:-crypt-v2}"
 	AUTH_MODE="${AUTH_MODE:-pki}"
 
 	# Derive CC_CIPHER from CERT_TYPE if not set
 	if [[ -z $CC_CIPHER ]]; then
-		if [[ $CERT_TYPE == "ecdsa" ]]; then
+		if [[ $CERT_TYPE == "ecdsa" || $CERT_TYPE == "ed25519" ]]; then
 			CC_CIPHER="TLS-ECDHE-ECDSA-WITH-AES-128-GCM-SHA256"
 		else
 			CC_CIPHER="TLS-ECDHE-RSA-WITH-AES-128-GCM-SHA256"
@@ -933,17 +978,17 @@ validate_configuration() {
 
 	# Validate DNS. Split-tunnel installs do not push a DNS server.
 	case "$DNS" in
-	system | unbound | cloudflare | quad9 | quad9-uncensored | fdn | dnswatch | opendns | google | yandex | adguard | nextdns | custom) ;;
+	system | unbound | cloudflare | quad9 | quad9-uncensored | opendns | google | yandex | adguard | nextdns | custom) ;;
 	"")
 		[[ $ROUTE_INTERNET == "n" ]] || log_fatal "A DNS provider is required when internet routing is enabled."
 		;;
-	*) log_fatal "Invalid DNS provider: $DNS. Valid providers: system, unbound, cloudflare, quad9, quad9-uncensored, fdn, dnswatch, opendns, google, yandex, adguard, nextdns, custom" ;;
+	*) log_fatal "Invalid DNS provider: $DNS. Valid providers: system, unbound, cloudflare, quad9, quad9-uncensored, opendns, google, yandex, adguard, nextdns, custom" ;;
 	esac
 
 	# Validate CERT_TYPE
 	case "$CERT_TYPE" in
-	ecdsa | rsa) ;;
-	*) log_fatal "Invalid cert type: $CERT_TYPE. Must be 'ecdsa' or 'rsa'." ;;
+	ecdsa | ed25519 | rsa) ;;
+	*) log_fatal "Invalid cert type: $CERT_TYPE. Must be 'ecdsa', 'ed25519' or 'rsa'." ;;
 	esac
 
 	# Validate TLS_SIG
@@ -1341,8 +1386,8 @@ cmd_install() {
 		--cert-type)
 			[[ -z "${2:-}" ]] && log_fatal "--cert-type requires an argument"
 			case "$2" in
-			ecdsa | rsa) CERT_TYPE="$2" ;;
-			*) log_fatal "Invalid cert-type: $2. Use 'ecdsa' or 'rsa'." ;;
+			ecdsa | ed25519 | rsa) CERT_TYPE="$2" ;;
+			*) log_fatal "Invalid cert-type: $2. Use 'ecdsa', 'ed25519' or 'rsa'." ;;
 			esac
 			shift 2
 			;;
@@ -1536,6 +1581,7 @@ cmd_uninstall() {
 
 	if [[ $force == true ]]; then
 		REMOVE=y
+		UNINSTALL_FORCE=y
 	fi
 
 	removeOpenVPN
@@ -1870,6 +1916,7 @@ parse_args() {
 		--log)
 			[[ -z "${2:-}" ]] && log_fatal "--log requires an argument"
 			LOG_FILE="$2"
+			[[ $LOG_FILE != /* ]] && LOG_FILE="$PWD/$LOG_FILE"
 			shift 2
 			;;
 		--no-log)
@@ -1975,9 +2022,9 @@ function checkOS() {
 
 		if [[ $ID == "debian" || $ID == "raspbian" ]]; then
 			# Debian testing and unstable do not set VERSION_ID.
-			if [[ -n ${VERSION_ID:-} && $VERSION_ID -lt 11 ]]; then
+			if [[ -n ${VERSION_ID:-} && $VERSION_ID -lt 12 ]]; then
 				log_warn "Your version of Debian is not supported."
-				log_info "However, if you're using Debian >= 11 or unstable/testing, you can continue at your own risk."
+				log_info "However, if you're using Debian >= 12 or unstable/testing, you can continue at your own risk."
 				until [[ $CONTINUE =~ (y|n) ]]; do
 					read -rp "Continue? [y/n]: " -e CONTINUE
 				done
@@ -1988,9 +2035,9 @@ function checkOS() {
 		elif [[ $ID == "ubuntu" ]]; then
 			OS="ubuntu"
 			MAJOR_UBUNTU_VERSION=$(echo "$VERSION_ID" | cut -d '.' -f1)
-			if [[ $MAJOR_UBUNTU_VERSION -lt 18 ]]; then
+			if [[ $MAJOR_UBUNTU_VERSION -lt 22 ]]; then
 				log_warn "Your version of Ubuntu is not supported."
-				log_info "However, if you're using Ubuntu >= 18.04 or beta, you can continue at your own risk."
+				log_info "However, if you're using Ubuntu >= 22.04 or beta, you can continue at your own risk."
 				until [[ $CONTINUE =~ (y|n) ]]; do
 					read -rp "Continue? [y/n]: " -e CONTINUE
 				done
@@ -2136,40 +2183,107 @@ function openvpnVersionAtLeast() {
 	return 1
 }
 
-# Check if kernel version is at least the specified version
-# Usage: kernelVersionAtLeast "6.16"
+# Check if the OpenSSL library that OpenVPN uses is at least the specified version
+# Usage: openvpnOpenSSLVersionAtLeast "3.5"
 # Returns 0 if version is >= specified, 1 otherwise
-function kernelVersionAtLeast() {
+function openvpnOpenSSLVersionAtLeast() {
 	local required_version="$1"
-	local kernel_version
+	local openssl_version
 
-	kernel_version=$(uname -r | cut -d'-' -f1)
-	if [[ -z "$kernel_version" ]]; then
+	# openvpn --version prints e.g. "library versions: OpenSSL 3.5.5 27 Jan 2026, LZO 2.10"
+	openssl_version=$(openvpn --version 2>/dev/null | sed -n 's/^library versions: OpenSSL \([0-9.]*\).*/\1/p')
+	if [[ -z "$openssl_version" ]]; then
 		return 1
 	fi
 
-	if [[ "$(printf '%s\n' "$required_version" "$kernel_version" | sort -V | head -n1)" == "$required_version" ]]; then
+	if [[ "$(printf '%s\n' "$required_version" "$openssl_version" | sort -V | head -n1)" == "$required_version" ]]; then
 		return 0
 	fi
 	return 1
 }
 
 # Check if Data Channel Offload (DCO) is available
-# DCO requires: OpenVPN 2.6+, kernel support (Linux 6.16+ or ovpn-dco module)
+# DCO needs a kernel module that matches the OpenVPN version:
+# - ovpn, in Linux 6.16+ or from ovpn-backports, needs OpenVPN 2.7+
+# - ovpn-dco-v2, the older out-of-tree module, needs OpenVPN 2.6
 # Returns 0 if DCO is available, 1 otherwise
 function isDCOAvailable() {
-	# DCO requires OpenVPN 2.6+
-	if ! openvpnVersionAtLeast "2.6"; then
-		return 1
-	fi
-
-	# DCO is built into Linux 6.16+, or available via ovpn-dco module
-	if kernelVersionAtLeast "6.16"; then
-		return 0
-	elif lsmod 2>/dev/null | grep -q "^ovpn_dco" || modinfo ovpn-dco &>/dev/null; then
-		return 0
+	if openvpnVersionAtLeast "2.7"; then
+		# /sys/module lists loaded modules, which also works in containers
+		if [[ -d /sys/module/ovpn ]] || modinfo ovpn &>/dev/null; then
+			return 0
+		fi
+	elif openvpnVersionAtLeast "2.6"; then
+		if [[ -d /sys/module/ovpn_dco_v2 ]] || modinfo ovpn-dco-v2 &>/dev/null; then
+			return 0
+		fi
 	fi
 	return 1
+}
+
+# With IPv6 forwarding on, Linux ignores Router Advertisements unless accept_ra
+# is 2. A server whose kernel learned its IPv6 default route from a Router
+# Advertisement (SLAAC) would lose its IPv6 address and route when they expire.
+# Prints the sysctl settings that keep Router Advertisements on those interfaces.
+function ipv6RouterAdvertisementSysctl() {
+	local nic conf
+	for nic in $(ip -6 route show default proto ra 2>/dev/null | grep -Po '(?<=dev )\S+' | sort -u); do
+		conf="/proc/sys/net/ipv6/conf/$nic"
+		# accept_ra is 0 when NetworkManager or systemd-networkd handles them
+		if [[ $(cat "$conf/accept_ra" 2>/dev/null) == 1 && $(cat "$conf/forwarding" 2>/dev/null) == 0 ]]; then
+			# sysctl uses / instead of . in interface names such as eth0.100
+			echo "net.ipv6.conf.${nic//./\/}.accept_ra=2"
+		fi
+	done
+}
+
+# Prints the file that nftables.service loads: /etc/nftables.conf on Debian and
+# Arch, /etc/sysconfig/nftables.conf on Fedora and RHEL, and
+# /etc/nftables/rules/main.nft on openSUSE. Reads it from the unit's ExecStart,
+# which also covers overrides.
+function nftablesConfigFile() {
+	local exec_start
+	exec_start=$(systemctl cat nftables 2>/dev/null | grep '^ExecStart=.' | tail -n 1)
+	local file_option='-f[[:space:]]+([^[:space:];"'\'']+)'
+	local include_statement='include[[:space:]]+"([^"]+)"'
+	if [[ $exec_start =~ $file_option || $exec_start =~ $include_statement ]]; then
+		echo "${BASH_REMATCH[1]}"
+	else
+		echo /etc/nftables.conf
+	fi
+}
+
+# Prints "<family> <table> <chain> <hook>" for each input or forward chain
+# outside the OpenVPN tables whose policy drops packets
+function nftablesDropChains() {
+	nft list chains 2>/dev/null | awk '
+		$1 == "table" { family = $2; table = $3 }
+		$1 == "chain" { chain = $2 }
+		match($0, /hook (input|forward)/) && /policy drop/ && table != "openvpn" && table != "openvpn-nat" {
+			print family, table, chain, substr($0, RSTART + 5, RLENGTH - 5)
+		}'
+}
+
+# In nftables, an accept only ends the chain it is in. Another table that
+# drops by default still drops OpenVPN traffic, so tell the admin which rules
+# to add there.
+function warnAboutNftablesDropChains() {
+	local drop_chains family table chain hook
+	drop_chains=$(nftablesDropChains)
+	[[ -n $drop_chains ]] || return 0
+
+	log_warn "Other nftables chains drop traffic by default. The OpenVPN rules can't override them, so clients may fail to connect or reach the internet."
+	log_warn "Allow OpenVPN in these chains, and add the same rules to your nftables config so they persist after a reboot:"
+	while read -r family table chain hook; do
+		if [[ $hook == input ]]; then
+			log_warn "  nft insert rule $family $table $chain $PROTOCOL dport $PORT accept"
+			log_warn "  nft insert rule $family $table $chain iifname \"tun*\" accept"
+		else
+			# A drop in the OpenVPN forward chain is final, so the access policy still applies
+			log_warn "  nft insert rule $family $table $chain iifname \"tun*\" accept"
+			log_warn "  nft insert rule $family $table $chain oifname \"tun*\" ct state established,related accept"
+		fi
+	done <<<"$drop_chains"
 }
 
 function installOpenVPNRepo() {
@@ -2186,8 +2300,9 @@ function installOpenVPNRepo() {
 			run_cmd_fatal "Removing existing OpenVPN repository configuration" rm -f "$repo_list"
 		fi
 
+		waitForApt
 		run_cmd_fatal "Update package lists" apt-get update
-		run_cmd_fatal "Installing prerequisites" apt-get install -y ca-certificates curl
+		run_cmd_fatal "Installing prerequisites" apt-get -o DPkg::Lock::Timeout="$APT_LOCK_TIMEOUT" install -y ca-certificates curl
 
 		# The OpenVPN repository does not publish packages for every Debian and
 		# Ubuntu suite. This commonly affects Debian testing and unstable.
@@ -2219,12 +2334,13 @@ function installOpenVPNRepo() {
 		echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/openvpn-repo-public.asc] ${repo_url} ${VERSION_CODENAME} main" >"$repo_list"
 
 		log_info "Updating package lists with new repository..."
+		waitForApt
 		run_cmd_fatal "Update package lists" apt-get update
 
 		log_info "OpenVPN official repository configured"
 
 	elif [[ $OS =~ (centos|oracle) ]]; then
-		# For RHEL-based systems, use Fedora Copr (OpenVPN 2.6 stable)
+		# For RHEL-based systems, use Fedora Copr (OpenVPN 2.7 stable)
 		# EPEL is required for pkcs11-helper dependency
 		log_info "Configuring OpenVPN Copr repository for RHEL-based system..."
 
@@ -2238,17 +2354,17 @@ function installOpenVPNRepo() {
 		if ! command -v dnf &>/dev/null; then
 			run_cmd_fatal "Installing EPEL repository" yum install -y "$EPEL_PACKAGE"
 			run_cmd_fatal "Installing yum-plugin-copr" yum install -y yum-plugin-copr
-			run_cmd_fatal "Enabling OpenVPN Copr repo" yum copr enable -y @OpenVPN/openvpn-release-2.6
+			run_cmd_fatal "Enabling OpenVPN Copr repo" yum copr enable -y @OpenVPN/openvpn-release-2.7
 		else
 			run_cmd_fatal "Installing EPEL repository" dnf install -y "$EPEL_PACKAGE"
 			run_cmd_fatal "Installing dnf-plugins-core" dnf install -y dnf-plugins-core
-			run_cmd_fatal "Enabling OpenVPN Copr repo" dnf copr enable -y @OpenVPN/openvpn-release-2.6
+			run_cmd_fatal "Enabling OpenVPN Copr repo" dnf copr enable -y @OpenVPN/openvpn-release-2.7
 		fi
 
 		log_info "OpenVPN Copr repository configured"
 
 	elif [[ $OS == "fedora" ]]; then
-		# Fedora already ships with recent OpenVPN 2.6.x, no Copr needed
+		# Fedora already ships recent OpenVPN packages, no Copr needed
 		log_info "Fedora already has recent OpenVPN packages, using distribution version"
 
 	else
@@ -2262,7 +2378,7 @@ function installUnbound() {
 	# Install Unbound if not present
 	if [[ ! -e /etc/unbound/unbound.conf ]]; then
 		if [[ $OS =~ (debian|ubuntu) ]]; then
-			run_cmd_fatal "Installing Unbound" apt-get install -y unbound
+			run_cmd_fatal "Installing Unbound" apt-get -o DPkg::Lock::Timeout="$APT_LOCK_TIMEOUT" install -y unbound
 		elif [[ $OS =~ (centos|oracle) ]]; then
 			run_cmd_fatal "Installing Unbound" yum install -y unbound
 		elif [[ $OS =~ (fedora|amzn2023) ]]; then
@@ -2272,6 +2388,8 @@ function installUnbound() {
 		elif [[ $OS == "arch" ]]; then
 			run_cmd_fatal "Installing Unbound" pacman -Syu --noconfirm unbound
 		fi
+		# Lets a forced uninstall remove Unbound only when this script installed it
+		echo "UNBOUND_INSTALLED=y" >>/etc/openvpn/server/openvpn-install.conf
 	fi
 
 	# Configure Unbound for OpenVPN (runs whether freshly installed or pre-existing)
@@ -2309,10 +2427,17 @@ function installUnbound() {
 		echo '    hide-version: yes'
 		echo '    harden-glue: yes'
 		echo '    harden-dnssec-stripped: yes'
+		# Fedora, RHEL and openSUSE enable this experimental option by default.
+		# It makes DNSSEC validation fail for random domains (SERVFAIL).
+		echo '    harden-referral-path: no'
 		echo ''
 		echo '    # Performance optimizations'
 		echo '    prefetch: yes'
-		echo '    use-caps-for-id: yes'
+		# After three timeouts for a query, this experimental option re-asks
+		# each nameserver and returns SERVFAIL unless all replies are identical.
+		# Names that return a different address on each query, such as
+		# github.com, then fail.
+		echo '    use-caps-for-id: no'
 		echo '    qname-minimisation: yes'
 		echo ''
 		echo '    # Allow binding before tun interface exists'
@@ -2340,6 +2465,16 @@ function installUnbound() {
 			echo '    control-enable: no'
 		fi
 	} >/etc/unbound/unbound.conf.d/openvpn.conf
+
+	# On openSUSE, unbound.service runs unbound-anchor before starting, and
+	# unbound-anchor exits with 1 when it updates the trust anchor file. This
+	# makes the first start fail. Update the file beforehand so it succeeds.
+	if [[ $OS == "opensuse" ]] && command -v unbound-anchor >/dev/null; then
+		_log_to_file "[CMD] unbound-anchor -a /var/lib/unbound/root.key"
+		unbound-anchor -a /var/lib/unbound/root.key -c /etc/unbound/icannbundle.pem -R >/dev/null 2>&1 || true
+		chown unbound:unbound /var/lib/unbound/root.key 2>/dev/null || true
+		chmod 644 /var/lib/unbound/root.key 2>/dev/null || true
+	fi
 
 	run_cmd "Enabling Unbound service" systemctl enable unbound
 	run_cmd "Starting Unbound service" systemctl restart unbound
@@ -2729,7 +2864,7 @@ function installQuestions() {
 	if [[ $ROUTE_INTERNET == "y" ]]; then
 		log_menu ""
 		log_prompt "What DNS resolvers do you want to use with the VPN?"
-		local dns_labels=("Current system resolvers (from /etc/resolv.conf)" "Self-hosted DNS Resolver (Unbound)" "Cloudflare (Anycast: worldwide)" "Quad9 (Anycast: worldwide)" "Quad9 uncensored (Anycast: worldwide)" "FDN (France)" "DNS.WATCH (Germany)" "OpenDNS (Anycast: worldwide)" "Google (Anycast: worldwide)" "Yandex Basic (Russia)" "AdGuard DNS (Anycast: worldwide)" "NextDNS (Anycast: worldwide)" "Custom")
+		local dns_labels=("Current system resolvers (from /etc/resolv.conf)" "Self-hosted DNS Resolver (Unbound)" "Cloudflare (Anycast: worldwide)" "Quad9 (Anycast: worldwide except France)" "Quad9 uncensored (Anycast: worldwide except France)" "OpenDNS (Anycast: worldwide except France and Portugal)" "Google (Anycast: worldwide)" "Yandex Basic (Russia)" "AdGuard DNS (Anycast: worldwide)" "NextDNS (Anycast: worldwide)" "Custom")
 		local dns_valid=false
 		until [[ $dns_valid == true ]]; do
 			select_with_labels "DNS" dns_labels DNS_PROVIDERS "cloudflare" DNS
@@ -2830,7 +2965,7 @@ function installQuestions() {
 		CC_CIPHER="TLS-ECDHE-ECDSA-WITH-AES-128-GCM-SHA256"
 		TLS13_CIPHERSUITES="TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256"
 		TLS_VERSION_MIN="1.2"
-		TLS_GROUPS="X25519:prime256v1:secp384r1:secp521r1"
+		TLS_GROUPS="$DEFAULT_TLS_GROUPS"
 		HMAC_ALG="SHA256"
 		TLS_SIG="crypt-v2"
 	else
@@ -2873,9 +3008,10 @@ function installQuestions() {
 		log_prompt "Choose what kind of certificate you want to use:"
 		log_menu "   1) ECDSA (recommended)"
 		log_menu "   2) RSA"
+		log_menu "   3) Ed25519 (not supported by OpenVPN clients built with mbedTLS)"
 		local cert_type_choice
-		until [[ $cert_type_choice =~ ^[1-2]$ ]]; do
-			read -rp "Certificate key type [1-2]: " -e -i 1 cert_type_choice
+		until [[ $cert_type_choice =~ ^[1-3]$ ]]; do
+			read -rp "Certificate key type [1-3]: " -e -i 1 cert_type_choice
 		done
 		case $cert_type_choice in
 		1)
@@ -2890,11 +3026,14 @@ function installQuestions() {
 			log_prompt "Choose which size you want to use for the certificate's RSA key:"
 			select_from_array "RSA key size" RSA_KEY_SIZES "2048" RSA_KEY_SIZE
 			;;
+		3)
+			CERT_TYPE="ed25519"
+			;;
 		esac
 		log_menu ""
 		log_prompt "Choose which cipher you want to use for the control channel:"
 		local cc_labels cc_values
-		if [[ $CERT_TYPE == "ecdsa" ]]; then
+		if [[ $CERT_TYPE == "ecdsa" || $CERT_TYPE == "ed25519" ]]; then
 			cc_labels=("ECDHE-ECDSA-AES-128-GCM-SHA256 (recommended)" "ECDHE-ECDSA-AES-256-GCM-SHA384" "ECDHE-ECDSA-CHACHA20-POLY1305 (OpenVPN 2.5+)")
 			cc_values=("TLS-ECDHE-ECDSA-WITH-AES-128-GCM-SHA256" "TLS-ECDHE-ECDSA-WITH-AES-256-GCM-SHA384" "TLS-ECDHE-ECDSA-WITH-CHACHA20-POLY1305-SHA256")
 		else
@@ -2950,7 +3089,7 @@ function installQuestions() {
 		done
 		case $TLS_GROUPS_CHOICE in
 		1)
-			TLS_GROUPS="X25519:prime256v1:secp384r1:secp521r1"
+			TLS_GROUPS="$DEFAULT_TLS_GROUPS"
 			;;
 		2)
 			TLS_GROUPS="X25519"
@@ -3046,6 +3185,25 @@ function installOpenVPN() {
 		fi
 	fi
 
+	# Choose the firewall backend before installing packages, so servers that
+	# already use firewalld or nftables don't get the iptables package.
+	FIREWALLD_PORT_ZONE=""
+	if systemctl is-active --quiet firewalld; then
+		FIREWALL_BACKEND=firewalld
+		# Open the port in the public interface's zone. Interfaces without a
+		# zone of their own use the default zone.
+		if [[ -n $NIC ]]; then
+			FIREWALLD_PORT_ZONE=$(firewall-cmd --get-zone-of-interface="$NIC" 2>/dev/null || true)
+		fi
+		if [[ -z $FIREWALLD_PORT_ZONE || $FIREWALLD_PORT_ZONE == 'no zone' ]]; then
+			FIREWALLD_PORT_ZONE=$(firewall-cmd --get-default-zone)
+		fi
+	elif systemctl is-active --quiet nftables; then
+		FIREWALL_BACKEND=nftables
+	else
+		FIREWALL_BACKEND=iptables
+	fi
+
 	# If OpenVPN isn't installed yet, install it. This script is more-or-less
 	# idempotent on multiple runs, but will only install OpenVPN from upstream
 	# the first time.
@@ -3057,20 +3215,28 @@ function installOpenVPN() {
 
 		log_info "Installing OpenVPN and dependencies..."
 		# socat is used for communicating with the OpenVPN management interface (client disconnect on revoke)
+		local -a firewall_packages=()
+		if [[ $FIREWALL_BACKEND == 'iptables' ]]; then
+			if [[ $OS == 'fedora' ]]; then
+				firewall_packages=(iptables-nft)
+			else
+				firewall_packages=(iptables)
+			fi
+		fi
 		if [[ $OS =~ (debian|ubuntu) ]]; then
-			run_cmd_fatal "Installing OpenVPN" apt-get install -y openvpn iptables openssl curl ca-certificates tar dnsutils socat
+			run_cmd_fatal "Installing OpenVPN" apt-get -o DPkg::Lock::Timeout="$APT_LOCK_TIMEOUT" install -y openvpn "${firewall_packages[@]}" openssl curl ca-certificates tar dnsutils socat
 		elif [[ $OS == 'centos' ]]; then
-			run_cmd_fatal "Installing OpenVPN" yum install -y openvpn iptables openssl ca-certificates curl tar bind-utils socat 'policycoreutils-python*'
+			run_cmd_fatal "Installing OpenVPN" yum install -y openvpn "${firewall_packages[@]}" openssl ca-certificates curl tar bind-utils socat 'policycoreutils-python*'
 		elif [[ $OS == 'oracle' ]]; then
-			run_cmd_fatal "Installing OpenVPN" yum install -y openvpn iptables openssl ca-certificates curl tar bind-utils socat policycoreutils-python-utils
+			run_cmd_fatal "Installing OpenVPN" yum install -y openvpn "${firewall_packages[@]}" openssl ca-certificates curl tar bind-utils socat policycoreutils-python-utils
 		elif [[ $OS == 'amzn2023' ]]; then
-			run_cmd_fatal "Installing OpenVPN" dnf install -y openvpn iptables openssl ca-certificates curl tar bind-utils socat
+			run_cmd_fatal "Installing OpenVPN" dnf install -y openvpn "${firewall_packages[@]}" openssl ca-certificates curl tar bind-utils socat
 		elif [[ $OS == 'fedora' ]]; then
-			run_cmd_fatal "Installing OpenVPN" dnf install -y openvpn iptables openssl ca-certificates curl tar bind-utils socat policycoreutils-python-utils
+			run_cmd_fatal "Installing OpenVPN" dnf install -y openvpn "${firewall_packages[@]}" openssl ca-certificates curl tar bind-utils socat policycoreutils-python-utils
 		elif [[ $OS == 'opensuse' ]]; then
-			run_cmd_fatal "Installing OpenVPN" zypper install -y openvpn iptables openssl ca-certificates curl tar bind-utils socat
+			run_cmd_fatal "Installing OpenVPN" zypper install -y openvpn "${firewall_packages[@]}" openssl ca-certificates curl tar bind-utils socat
 		elif [[ $OS == 'arch' ]]; then
-			run_cmd_fatal "Installing OpenVPN" pacman --needed --noconfirm -Syu openvpn iptables openssl ca-certificates curl tar bind socat
+			run_cmd_fatal "Installing OpenVPN" pacman --needed --noconfirm -Syu openvpn "${firewall_packages[@]}" openssl ca-certificates curl tar bind socat
 		fi
 
 		# Verify ChaCha20-Poly1305 compatibility if selected
@@ -3085,14 +3251,14 @@ function installOpenVPN() {
 
 		# Check Data Channel Offload (DCO) availability
 		if isDCOAvailable; then
-			# Check if configuration is DCO-compatible (udp or udp6)
-			if [[ $PROTOCOL =~ ^udp ]] && [[ $CIPHER =~ (GCM|CHACHA20-POLY1305) ]]; then
+			# DCO needs an AEAD cipher. On Linux it works with both UDP and TCP.
+			if [[ $CIPHER =~ (GCM|CHACHA20-POLY1305) ]]; then
 				log_info "Data Channel Offload (DCO) is available and will be used for improved performance"
 			else
-				log_info "Data Channel Offload (DCO) is available but not enabled (requires UDP, AEAD cipher)"
+				log_info "Data Channel Offload (DCO) is available but not enabled (requires an AEAD cipher)"
 			fi
 		else
-			log_info "Data Channel Offload (DCO) is not available (requires OpenVPN 2.6+ and kernel support)"
+			log_info "Data Channel Offload (DCO) is not available (requires OpenVPN 2.7 and Linux 6.16+, or the ovpn-dco kernel module)"
 		fi
 
 		# Create the server directory (OpenVPN 2.4+ directory structure)
@@ -3149,6 +3315,10 @@ function installOpenVPN() {
 		ecdsa)
 			echo "set_var EASYRSA_ALGO ec" >vars
 			echo "set_var EASYRSA_CURVE $CERT_CURVE" >>vars
+			;;
+		ed25519)
+			echo "set_var EASYRSA_ALGO ed" >vars
+			echo "set_var EASYRSA_CURVE ed25519" >>vars
 			;;
 		rsa)
 			echo "set_var EASYRSA_KEY_SIZE $RSA_KEY_SIZE" >vars
@@ -3228,7 +3398,7 @@ function installOpenVPN() {
 	# Move all the generated files
 	log_info "Copying certificates..."
 	if [[ $AUTH_MODE == "pki" ]]; then
-		run_cmd_fatal "Copying certificates to /etc/openvpn/server" cp pki/ca.crt pki/private/ca.key "pki/issued/$SERVER_NAME.crt" "pki/private/$SERVER_NAME.key" /etc/openvpn/server/easy-rsa/pki/crl.pem /etc/openvpn/server
+		run_cmd_fatal "Copying certificates to /etc/openvpn/server" cp pki/ca.crt "pki/issued/$SERVER_NAME.crt" "pki/private/$SERVER_NAME.key" /etc/openvpn/server/easy-rsa/pki/crl.pem /etc/openvpn/server
 		# Make cert revocation list readable for non-root
 		run_cmd "Setting CRL permissions" chmod 644 /etc/openvpn/server/crl.pem
 	else
@@ -3260,8 +3430,11 @@ function installOpenVPN() {
 		echo "user $OPENVPN_USER
 group $OPENVPN_GROUP" >>/etc/openvpn/server/server.conf
 	fi
-	echo "persist-key
-persist-tun
+	# OpenVPN 2.7 always keeps keys in memory and warns about persist-key
+	if ! openvpnVersionAtLeast "2.7"; then
+		echo "persist-key" >>/etc/openvpn/server/server.conf
+	fi
+	echo "persist-tun
 keepalive 10 120
 topology subnet" >>/etc/openvpn/server/server.conf
 
@@ -3271,11 +3444,7 @@ topology subnet" >>/etc/openvpn/server/server.conf
 
 	# IPv6 server directive (only if clients get IPv6)
 	if [[ $CLIENT_IPV6 == "y" ]]; then
-		{
-			echo "server-ipv6 ${VPN_SUBNET_IPV6}/112"
-			echo "tun-ipv6"
-			echo "push tun-ipv6"
-		} >>/etc/openvpn/server/server.conf
+		echo "server-ipv6 ${VPN_SUBNET_IPV6}/112" >>/etc/openvpn/server/server.conf
 	fi
 
 	# ifconfig-pool-persist is incompatible with duplicate-cn
@@ -3340,26 +3509,6 @@ topology subnet" >>/etc/openvpn/server/server.conf
 			if [[ $CLIENT_IPV6 == 'y' ]]; then
 				echo 'push "dhcp-option DNS 2620:fe::10"' >>/etc/openvpn/server/server.conf
 				echo 'push "dhcp-option DNS 2620:fe::fe:10"' >>/etc/openvpn/server/server.conf
-			fi
-			;;
-		fdn)
-			if [[ $CLIENT_IPV4 == 'y' ]]; then
-				echo 'push "dhcp-option DNS 80.67.169.40"' >>/etc/openvpn/server/server.conf
-				echo 'push "dhcp-option DNS 80.67.169.12"' >>/etc/openvpn/server/server.conf
-			fi
-			if [[ $CLIENT_IPV6 == 'y' ]]; then
-				echo 'push "dhcp-option DNS 2001:910:800::40"' >>/etc/openvpn/server/server.conf
-				echo 'push "dhcp-option DNS 2001:910:800::12"' >>/etc/openvpn/server/server.conf
-			fi
-			;;
-		dnswatch)
-			if [[ $CLIENT_IPV4 == 'y' ]]; then
-				echo 'push "dhcp-option DNS 84.200.69.80"' >>/etc/openvpn/server/server.conf
-				echo 'push "dhcp-option DNS 84.200.70.40"' >>/etc/openvpn/server/server.conf
-			fi
-			if [[ $CLIENT_IPV6 == 'y' ]]; then
-				echo 'push "dhcp-option DNS 2001:1608:10:25::1c04:b12f"' >>/etc/openvpn/server/server.conf
-				echo 'push "dhcp-option DNS 2001:1608:10:25::9249:d69b"' >>/etc/openvpn/server/server.conf
 			fi
 			;;
 		opendns)
@@ -3451,7 +3600,12 @@ topology subnet" >>/etc/openvpn/server/server.conf
 		echo "tun-mtu $MTU" >>/etc/openvpn/server/server.conf
 	fi
 
-	# Use ECDH key exchange (dh none) with tls-groups for curve negotiation
+	# Use ECDH key exchange (dh none) with tls-groups for curve negotiation.
+	# With OpenSSL 3.5+, prefer the hybrid post-quantum group X25519MLKEM768.
+	# Clients without it still negotiate X25519 or a NIST curve.
+	if [[ $TLS_GROUPS == "$DEFAULT_TLS_GROUPS" ]] && openvpnOpenSSLVersionAtLeast "3.5"; then
+		TLS_GROUPS="X25519MLKEM768:$TLS_GROUPS"
+	fi
 	echo "dh none" >>/etc/openvpn/server/server.conf
 	echo "tls-groups $TLS_GROUPS" >>/etc/openvpn/server/server.conf
 
@@ -3478,9 +3632,10 @@ key $SERVER_NAME.key
 auth $HMAC_ALG
 cipher $CIPHER
 ignore-unknown-option data-ciphers
-data-ciphers $CIPHER
-ncp-ciphers $CIPHER
-tls-server
+data-ciphers $CIPHER"
+		# ncp-ciphers is the OpenVPN 2.4 name; 2.5+ treats it as data-ciphers and warns
+		openvpnVersionAtLeast "2.5" || echo "ncp-ciphers $CIPHER"
+		echo "tls-server
 tls-version-min $TLS_VERSION_MIN"
 		[[ $AUTH_MODE == "pki" ]] && echo "remote-cert-tls client"
 		echo "tls-cipher $CC_CIPHER
@@ -3492,15 +3647,9 @@ verb 3"
 	} >>/etc/openvpn/server/server.conf
 
 	# Record installer-owned policy so firewall rules can be removed exactly.
-	if systemctl is-active --quiet firewalld; then
-		FIREWALL_BACKEND=firewalld
-	elif systemctl is-active --quiet nftables; then
-		FIREWALL_BACKEND=nftables
-	else
-		FIREWALL_BACKEND=iptables
-	fi
 	{
 		echo "FIREWALL_BACKEND=$FIREWALL_BACKEND"
+		echo "FIREWALLD_PORT_ZONE=$FIREWALLD_PORT_ZONE"
 		echo "ROUTE_INTERNET=$ROUTE_INTERNET"
 		echo "CLIENT_TO_CLIENT=$CLIENT_TO_CLIENT"
 		echo "LOCAL_NETWORKS=$LOCAL_NETWORKS"
@@ -3519,6 +3668,9 @@ verb 3"
 	if [[ $OPENVPN_USER != "nobody" ]]; then
 		log_info "Setting ownership for OpenVPN user..."
 		chown -R "$OPENVPN_USER:$OPENVPN_GROUP" /etc/openvpn/server
+		# OpenVPN doesn't read the PKI directory. Keep the CA and client
+		# private keys owned by root.
+		chown -R root:root /etc/openvpn/server/easy-rsa
 		chown "$OPENVPN_USER:$OPENVPN_GROUP" /var/log/openvpn
 	fi
 	chown root:root /etc/openvpn/server/openvpn-install.conf
@@ -3537,7 +3689,13 @@ verb 3"
 		echo '# IPv4 forwarding not required by the selected access policy' >/etc/sysctl.d/99-openvpn.conf
 	fi
 	if [[ $CLIENT_IPV6 == 'y' ]] && { [[ $ROUTE_INTERNET == 'y' ]] || has_local_network_family 6 || [[ $CLIENT_TO_CLIENT == 'y' ]]; }; then
+		local ra_sysctl
+		ra_sysctl=$(ipv6RouterAdvertisementSysctl)
 		echo 'net.ipv6.conf.all.forwarding=1' >>/etc/sysctl.d/99-openvpn.conf
+		if [[ -n $ra_sysctl ]]; then
+			log_info "Keeping IPv6 Router Advertisements enabled: ${ra_sysctl//$'\n'/, }"
+			echo "$ra_sysctl" >>/etc/sysctl.d/99-openvpn.conf
+		fi
 	fi
 	# Apply sysctl rules
 	run_cmd "Applying sysctl rules" sysctl --system
@@ -3603,6 +3761,11 @@ verb 3"
 				echo "/{,var/}run/openvpn-server/** rw,"
 			} >>/etc/apparmor.d/local/openvpn
 		fi
+		# With "user nobody", OpenVPN needs CAP_SETPCAP to keep CAP_NET_ADMIN
+		# after dropping privileges. Without it, OpenVPN disables DCO.
+		if ! grep -q "capability setpcap" /etc/apparmor.d/local/openvpn; then
+			echo "capability setpcap," >>/etc/apparmor.d/local/openvpn
+		fi
 		run_cmd "Reloading AppArmor profile" apparmor_parser -r /etc/apparmor.d/openvpn
 	fi
 
@@ -3627,7 +3790,7 @@ verb 3"
 		# destination rules to forwarded traffic; zone rich rules alone only
 		# govern traffic addressed to the server.
 		log_info "firewalld detected, using firewall-cmd..."
-		run_cmd_fatal "Adding OpenVPN port to firewalld" firewall-cmd --permanent --add-port="$PORT/$PROTOCOL"
+		run_cmd_fatal "Adding OpenVPN port to firewalld zone $FIREWALLD_PORT_ZONE" firewall-cmd --permanent --zone="$FIREWALLD_PORT_ZONE" --add-port="$PORT/$PROTOCOL"
 		run_cmd_fatal "Creating OpenVPN firewalld zone" firewall-cmd --permanent --new-zone=openvpn-install
 		run_cmd_fatal "Creating OpenVPN firewalld policy" firewall-cmd --permanent --new-policy=openvpn-egress
 		run_cmd_fatal "Setting OpenVPN policy ingress" firewall-cmd --permanent --policy=openvpn-egress --add-ingress-zone=openvpn-install
@@ -3670,6 +3833,15 @@ verb 3"
 
 		if [[ $CLIENT_TO_CLIENT == 'y' ]]; then
 			run_cmd_fatal "Allowing firewalld intra-zone forwarding" firewall-cmd --permanent --zone=openvpn-install --add-forward
+			# With DCO, traffic between clients goes through the kernel's forward
+			# path. The policy also applies to traffic that stays in the zone and
+			# drops it unless the VPN subnet is accepted explicitly.
+			if [[ $CLIENT_IPV4 == 'y' ]]; then
+				run_cmd_fatal "Allowing IPv4 client-to-client traffic" firewall-cmd --permanent --policy=openvpn-egress --add-rich-rule="rule priority=\"-300\" family=\"ipv4\" destination address=\"$VPN_SUBNET_IPV4/24\" accept"
+			fi
+			if [[ $CLIENT_IPV6 == 'y' ]]; then
+				run_cmd_fatal "Allowing IPv6 client-to-client traffic" firewall-cmd --permanent --policy=openvpn-egress --add-rich-rule="rule priority=\"-300\" family=\"ipv6\" destination address=\"${VPN_SUBNET_IPV6}/112\" accept"
+			fi
 		fi
 
 		run_cmd_fatal "Reloading firewalld" firewall-cmd --reload
@@ -3766,18 +3938,37 @@ verb 3"
 			} >>/etc/nftables/openvpn.nft
 		fi
 
-		if ! grep -q 'include.*/etc/nftables/openvpn.nft' /etc/nftables.conf; then
-			run_cmd_fatal "Adding include to nftables.conf" sh -c 'echo "include \"/etc/nftables/openvpn.nft\"" >> /etc/nftables.conf'
+		# Load the rules at boot from the file that nftables.service reads
+		local nftables_conf
+		nftables_conf=$(nftablesConfigFile)
+		if ! grep -qs 'include.*/etc/nftables/openvpn.nft' "$nftables_conf"; then
+			log_info "Adding the OpenVPN rules to $nftables_conf"
+			run_cmd_fatal "Creating nftables config directory" mkdir -p "$(dirname "$nftables_conf")"
+			echo 'include "/etc/nftables/openvpn.nft"' >>"$nftables_conf" || log_fatal "Failed to update $nftables_conf"
 		fi
 		run_cmd_fatal "Reloading nftables" systemctl reload nftables
+		warnAboutNftablesDropChains
 	else
 		# Use iptables for systems without firewalld or nftables
 		run_cmd_fatal "Creating iptables directory" mkdir -p /etc/iptables
+
+		# Recent kernels can be built without legacy iptables support, which
+		# `iptables` still uses on some systems. When it can't reach the
+		# kernel, make the rule scripts use the nftables-based commands.
+		local iptables_wrappers=""
+		if ! iptables -nL INPUT >/dev/null 2>&1 && command -v iptables-nft >/dev/null; then
+			log_info "Legacy iptables is not available, using iptables-nft"
+			iptables_wrappers='iptables() { iptables-nft "$@"; }
+ip6tables() { ip6tables-nft "$@"; }'
+		fi
 
 		# Dedicated chains enforce the same policy for userspace and DCO traffic.
 		{
 			echo "#!/bin/sh"
 			echo "set -eu"
+			if [[ -n $iptables_wrappers ]]; then
+				echo "$iptables_wrappers"
+			fi
 			echo "if iptables -nL OPENVPN_INSTALL_FORWARD >/dev/null 2>&1; then"
 			echo "  echo 'iptables chain OPENVPN_INSTALL_FORWARD already exists' >&2"
 			echo "  exit 1"
@@ -3794,6 +3985,9 @@ verb 3"
 		{
 			echo "#!/bin/sh"
 			echo "set -u"
+			if [[ -n $iptables_wrappers ]]; then
+				echo "$iptables_wrappers"
+			fi
 			echo 'remove_rule() { "$@" 2>/dev/null || true; }'
 		} >/etc/iptables/rm-openvpn-rules.sh
 
@@ -3941,7 +4135,6 @@ WantedBy=multi-user.target" >/etc/systemd/system/iptables-openvpn.service
 dev tun
 resolv-retry infinite
 nobind
-persist-key
 persist-tun"
 		[[ $AUTH_MODE == "pki" ]] && echo "remote-cert-tls server
 verify-x509-name $SERVER_NAME name"
@@ -3950,7 +4143,6 @@ auth-nocache
 cipher $CIPHER
 ignore-unknown-option data-ciphers
 data-ciphers $CIPHER
-ncp-ciphers $CIPHER
 tls-client
 tls-version-min $TLS_VERSION_MIN
 tls-cipher $CC_CIPHER
@@ -4017,8 +4209,8 @@ function setClientConfigPermissions() {
 	if [[ -n "$owner" ]]; then
 		local owner_group
 		owner_group=$(id -gn "$owner")
-		chmod go-rw "$filepath"
-		chown "$owner:$owner_group" "$filepath"
+		# -h changes the path itself, even if it was replaced with a symlink
+		chown -h "$owner:$owner_group" "$filepath"
 	fi
 }
 
@@ -4045,8 +4237,18 @@ function writeClientConfig() {
 		clientFilePath="$homeDir/$client.ovpn"
 	fi
 
-	# Generate the .ovpn config file
-	generateClientConfig "$client" "$clientFilePath"
+	# The .ovpn file contains the client's private key. Remove any existing
+	# file or symlink, then create a new file that only its owner can read.
+	# noclobber (set -C) stops the shell from overwriting a file that
+	# another user creates at this path after the rm.
+	rm -f "$clientFilePath"
+	if ! (
+		umask 077
+		set -C
+		generateClientConfig "$client" "$clientFilePath"
+	); then
+		log_fatal "Failed to write client config to $clientFilePath"
+	fi
 
 	# Set proper ownership and permissions if client matches a system user
 	local clientOwner
@@ -4055,6 +4257,26 @@ function writeClientConfig() {
 
 	# Export path for caller to use
 	GENERATED_CONFIG_PATH="$clientFilePath"
+}
+
+# Prints a client's certificate, or nothing if the client has none
+function clientCertificate() {
+	awk '/BEGIN/,/END CERTIFICATE/' "/etc/openvpn/server/easy-rsa/pki/issued/$1.crt" 2>/dev/null
+}
+
+# Removes <client>.ovpn from /root and home directories when the file contains
+# the given certificate, so only files this script generated are removed.
+# Another .ovpn file with the same name, such as a VPN provider's, stays.
+# Usage: removeClientConfigFiles <client_name> <certificate>
+function removeClientConfigFiles() {
+	local client="$1" cert="$2" file
+	[[ -n $cert ]] || return 0
+	for file in "/root/$client.ovpn" /home/*/"$client.ovpn"; do
+		# Skip symlinks, which could point the check at another file
+		if [[ -f $file && ! -L $file && $(<"$file") == *"$cert"* ]]; then
+			run_cmd "Removing $file" rm -f "$file"
+		fi
+	done
 }
 
 # Helper function to regenerate the CRL after certificate changes
@@ -4089,8 +4311,8 @@ function generateClientConfig() {
 	fi
 
 	# Generate the custom client.ovpn
-	run_cmd "Creating client config" cp /etc/openvpn/server/client-template.txt "$filepath"
 	{
+		cat /etc/openvpn/server/client-template.txt
 		if [[ $auth_mode == "pki" ]]; then
 			# PKI mode: include CA certificate
 			echo "<ca>"
@@ -4151,7 +4373,7 @@ function generateClientConfig() {
 			echo "</tls-auth>"
 			;;
 		esac
-	} >>"$filepath"
+	} >"$filepath"
 }
 
 # Helper function to get the current auth mode
@@ -4679,6 +4901,10 @@ function revokeClient() {
 		auth_mode=$(cat AUTH_MODE_GENERATED)
 	fi
 
+	# Read the certificate before Easy-RSA moves it out of pki/issued
+	local client_cert
+	client_cert=$(clientCertificate "$CLIENT")
+
 	log_info "Revoking certificate for $CLIENT..."
 
 	if [[ $auth_mode == "pki" ]]; then
@@ -4701,8 +4927,7 @@ function revokeClient() {
 		fi
 	fi
 
-	run_cmd "Removing client config from /home" find /home/ -maxdepth 2 -name "$CLIENT.ovpn" -delete
-	run_cmd "Removing client config from /root" rm -f "/root/$CLIENT.ovpn"
+	removeClientConfigFiles "$CLIENT" "$client_cert"
 	run_cmd "Removing IP assignment" sed -i "/^$CLIENT,.*/d" /etc/openvpn/server/ipp.txt
 
 	# Disconnect the client if currently connected
@@ -4971,6 +5196,17 @@ function removeUnbound() {
 			sed -i '/^include: "\/etc\/unbound\/unbound\.conf\.d\/\*\.conf"$/d' /etc/unbound/unbound.conf
 	fi
 
+	# A forced uninstall can't ask. Unbound may serve other clients when it was
+	# installed before OpenVPN, so only remove it when this script installed it.
+	if [[ -z $REMOVE_UNBOUND && $UNINSTALL_FORCE == y ]]; then
+		if [[ $UNBOUND_INSTALLED == y ]]; then
+			REMOVE_UNBOUND=y
+		else
+			log_info "Keeping Unbound: it was installed before OpenVPN or by an older version of this script."
+			REMOVE_UNBOUND=n
+		fi
+	fi
+
 	until [[ $REMOVE_UNBOUND =~ (y|n) ]]; do
 		log_info "If you were already using Unbound before installing OpenVPN, I removed the configuration related to OpenVPN."
 		read -rp "Do you want to completely remove Unbound? [y/n]: " -e REMOVE_UNBOUND
@@ -4981,7 +5217,7 @@ function removeUnbound() {
 		run_cmd "Stopping Unbound" systemctl stop unbound
 
 		if [[ $OS =~ (debian|ubuntu) ]]; then
-			run_cmd "Removing Unbound" apt-get remove --purge -y unbound
+			run_cmd "Removing Unbound" apt-get -o DPkg::Lock::Timeout="$APT_LOCK_TIMEOUT" remove --purge -y unbound
 		elif [[ $OS == 'arch' ]]; then
 			run_cmd "Removing Unbound" pacman --noconfirm -R unbound
 		elif [[ $OS =~ (centos|oracle) ]]; then
@@ -5021,11 +5257,13 @@ function removeOpenVPN() {
 		if [[ -f $install_config ]]; then
 			has_policy_manifest=y
 			FIREWALL_BACKEND=$(grep '^FIREWALL_BACKEND=' "$install_config" | cut -d= -f2-)
+			FIREWALLD_PORT_ZONE=$(grep '^FIREWALLD_PORT_ZONE=' "$install_config" | cut -d= -f2- || true)
 			ROUTE_INTERNET=$(grep '^ROUTE_INTERNET=' "$install_config" | cut -d= -f2-)
 			CLIENT_TO_CLIENT=$(grep '^CLIENT_TO_CLIENT=' "$install_config" | cut -d= -f2-)
 			LOCAL_NETWORKS=$(grep '^LOCAL_NETWORKS=' "$install_config" | cut -d= -f2-)
 			CLIENT_IPV4=$(grep '^CLIENT_IPV4=' "$install_config" | cut -d= -f2-)
 			CLIENT_IPV6=$(grep '^CLIENT_IPV6=' "$install_config" | cut -d= -f2-)
+			UNBOUND_INSTALLED=$(grep '^UNBOUND_INSTALLED=' "$install_config" | cut -d= -f2- || true)
 			VPN_GATEWAY_IPV4="${VPN_SUBNET_IPV4%.*}.1"
 			VPN_GATEWAY_IPV6="${VPN_SUBNET_IPV6}1"
 		fi
@@ -5040,7 +5278,11 @@ function removeOpenVPN() {
 		# Remove firewall rules
 		log_info "Removing firewall rules..."
 		if systemctl is-active --quiet firewalld && { [[ $has_policy_manifest == 'y' && $FIREWALL_BACKEND == 'firewalld' ]] || { [[ $has_policy_manifest == 'n' ]] && firewall-cmd --list-ports | grep -q "$PORT/$PROTOCOL_BASE"; }; }; then
-			run_cmd "Removing OpenVPN port from firewalld" firewall-cmd --permanent --remove-port="$PORT/$PROTOCOL_BASE"
+			# Installs from before FIREWALLD_PORT_ZONE was recorded used the default zone.
+			if [[ -z ${FIREWALLD_PORT_ZONE:-} ]]; then
+				FIREWALLD_PORT_ZONE=$(firewall-cmd --get-default-zone)
+			fi
+			run_cmd "Removing OpenVPN port from firewalld zone $FIREWALLD_PORT_ZONE" firewall-cmd --permanent --zone="$FIREWALLD_PORT_ZONE" --remove-port="$PORT/$PROTOCOL_BASE"
 			if [[ $has_policy_manifest == 'y' ]]; then
 				firewall-cmd --permanent --delete-policy=openvpn-egress 2>/dev/null || true
 				firewall-cmd --permanent --delete-zone=openvpn-install 2>/dev/null || true
@@ -5061,7 +5303,13 @@ function removeOpenVPN() {
 			nft delete table inet openvpn 2>/dev/null || true
 			nft delete table ip openvpn-nat 2>/dev/null || true
 			nft delete table ip6 openvpn-nat 2>/dev/null || true
-			run_cmd "Removing include from nftables.conf" sed -i '/include.*openvpn\.nft/d' /etc/nftables.conf
+			# Older versions always used /etc/nftables.conf
+			local nftables_conf
+			for nftables_conf in "$(nftablesConfigFile)" /etc/nftables.conf; do
+				if [[ -f $nftables_conf ]]; then
+					run_cmd "Removing include from $nftables_conf" sed -i '/include.*openvpn\.nft/d' "$nftables_conf"
+				fi
+			done
 			run_cmd "Removing nftables rules file" rm -f /etc/nftables/openvpn.nft
 		elif [[ $has_policy_manifest == 'y' && $FIREWALL_BACKEND == 'iptables' && -f /etc/systemd/system/iptables-openvpn.service ]] || [[ $has_policy_manifest == 'n' && -f /etc/systemd/system/iptables-openvpn.service ]]; then
 			# iptables was used
@@ -5084,7 +5332,7 @@ function removeOpenVPN() {
 
 		log_info "Removing OpenVPN package..."
 		if [[ $OS =~ (debian|ubuntu) ]]; then
-			run_cmd "Removing OpenVPN" apt-get remove --purge -y openvpn
+			run_cmd "Removing OpenVPN" apt-get -o DPkg::Lock::Timeout="$APT_LOCK_TIMEOUT" remove --purge -y openvpn
 			# Remove OpenVPN official repository and GPG key
 			if [[ -e /etc/apt/sources.list.d/openvpn-aptrepo.list ]]; then
 				run_cmd "Removing OpenVPN repo" rm /etc/apt/sources.list.d/openvpn-aptrepo.list
@@ -5092,17 +5340,21 @@ function removeOpenVPN() {
 			if [[ -e /etc/apt/keyrings/openvpn-repo-public.asc ]]; then
 				run_cmd "Removing OpenVPN GPG key" rm /etc/apt/keyrings/openvpn-repo-public.asc
 			fi
+			waitForApt
 			run_cmd_fatal "Updating package lists" apt-get update
 		elif [[ $OS == 'arch' ]]; then
 			run_cmd "Removing OpenVPN" pacman --noconfirm -R openvpn
 		elif [[ $OS =~ (centos|oracle) ]]; then
 			run_cmd "Removing OpenVPN" yum remove -y openvpn
-			# Disable Copr repo if it was enabled
-			if command -v dnf &>/dev/null; then
-				run_cmd "Disabling OpenVPN Copr repo" dnf copr disable -y @OpenVPN/openvpn-release-2.6 2>/dev/null || true
-			else
-				run_cmd "Disabling OpenVPN Copr repo" yum copr disable -y @OpenVPN/openvpn-release-2.6 2>/dev/null || true
-			fi
+			# Disable the Copr repo. Older installs used the 2.6 repo.
+			local copr_repo
+			for copr_repo in @OpenVPN/openvpn-release-2.7 @OpenVPN/openvpn-release-2.6; do
+				if command -v dnf &>/dev/null; then
+					run_cmd "Disabling OpenVPN Copr repo" dnf copr disable -y "$copr_repo" 2>/dev/null || true
+				else
+					run_cmd "Disabling OpenVPN Copr repo" yum copr disable -y "$copr_repo" 2>/dev/null || true
+				fi
+			done
 		elif [[ $OS == 'amzn2023' ]]; then
 			run_cmd "Removing OpenVPN" dnf remove -y openvpn
 		elif [[ $OS == 'fedora' ]]; then
@@ -5112,8 +5364,12 @@ function removeOpenVPN() {
 		fi
 
 		# Cleanup
-		run_cmd "Removing client configs from /home" find /home/ -maxdepth 2 -name "*.ovpn" -delete
-		run_cmd "Removing client configs from /root" find /root/ -maxdepth 1 -name "*.ovpn" -delete
+		local cert_file client
+		for cert_file in /etc/openvpn/server/easy-rsa/pki/issued/*.crt; do
+			[[ -f $cert_file ]] || continue
+			client=$(basename "$cert_file" .crt)
+			removeClientConfigFiles "$client" "$(clientCertificate "$client")"
+		done
 		run_cmd "Removing /etc/openvpn" rm -rf /etc/openvpn
 		run_cmd "Removing OpenVPN docs" rm -rf /usr/share/doc/openvpn*
 		run_cmd "Removing sysctl config" rm -f /etc/sysctl.d/99-openvpn.conf

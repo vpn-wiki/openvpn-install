@@ -41,11 +41,22 @@ wait_for_file() {
 	local description="$2"
 	local timeout="${3:-$WAIT_TIMEOUT_SIGNAL}"
 
-	wait_until "$description" "$timeout" 2 test -f "$path"
+	wait_until "$description" "$timeout" 1 test -f "$path"
 }
 
 tun_has_ipv4() {
 	ip addr show tun0 2>/dev/null | grep -q "inet "
+}
+
+openvpn_stopped() {
+	! pgrep -x openvpn >/dev/null && ! ip link show tun0 >/dev/null 2>&1
+}
+
+# Stop the VPN client and wait until tun0 is gone. With DCO, the kernel can
+# keep the old interface up for a moment after OpenVPN exits.
+stop_openvpn() {
+	pkill openvpn 2>/dev/null || true
+	wait_until "OpenVPN client to stop" 30 1 openvpn_stopped
 }
 
 wait_for_tun_ipv4() {
@@ -68,9 +79,14 @@ wait_for_tun_ipv4() {
 		if [ -f "$log_file" ]; then
 			tail -3 "$log_file"
 		fi
-		sleep 2
-		elapsed=$((elapsed + 2))
+		sleep 1
+		elapsed=$((elapsed + 1))
 	done
+}
+
+# OpenVPN logs this line after it has added the pushed routes
+vpn_ready() {
+	grep -q "Initialization Sequence Completed" "$1"
 }
 
 gateway_ping_ok() {
@@ -99,7 +115,7 @@ wait_for_revoked_reconnect_rejected() {
 	local elapsed=0
 
 	while [ "$elapsed" -le "$timeout" ]; do
-		if tun_has_ipv4; then
+		if [ -f "$log_file" ] && grep -q "Initialization Sequence Completed" "$log_file"; then
 			echo "FAIL: Connection succeeded with revoked certificate!"
 			cat "$log_file" 2>/dev/null || true
 			exit 1
@@ -136,20 +152,24 @@ test_dns_resolution() {
 	# This verifies recursive DNS connectivity. Use an unsigned zone so the test
 	# does not depend on DNSSEC key retrieval over GitHub runner networks.
 	echo "$label: Testing DNS resolution via Unbound ($VPN_GATEWAY)..."
-	for i in $(seq 1 10); do
+	# Unbound caches a failed DNSSEC validation for 60 seconds (val-bogus-ttl),
+	# so keep retrying past that before failing
+	local attempt=0 deadline=$((SECONDS + 90))
+	while [ "$SECONDS" -lt "$deadline" ]; do
+		attempt=$((attempt + 1))
 		DIG_OUTPUT=$(dig @"$VPN_GATEWAY" "$test_name" +short +time=5 2>&1)
 		if [ -n "$DIG_OUTPUT" ] && ! echo "$DIG_OUTPUT" | grep -qi "timed out\|SERVFAIL\|connection refused"; then
 			success=true
 			break
 		fi
-		echo "DNS attempt $i failed:"
+		echo "DNS attempt $attempt failed:"
 		echo "$DIG_OUTPUT"
 		sleep 2
 	done
 	if [ "$success" = true ]; then
 		echo "PASS: DNS resolution through Unbound works"
 	else
-		echo "FAIL: DNS resolution through Unbound failed after 10 attempts"
+		echo "FAIL: DNS resolution through Unbound failed after $attempt attempts"
 		dig @"$VPN_GATEWAY" "$test_name" +time=5 || true
 		exit 1
 	fi
@@ -189,10 +209,8 @@ wait_for_tun_ipv4 "VPN connection" /var/log/openvpn.log
 echo "=== VPN Connected! ==="
 ip addr show tun0
 
-# Allow routing tables to stabilize before running tests
-# This prevents race conditions where tun0 is up but routing isn't ready
-echo "Waiting for routing to stabilize..."
-sleep 5
+# tun0 gets its address before OpenVPN adds the pushed routes
+wait_until "pushed routes" 30 1 vpn_ready /var/log/openvpn.log
 
 # Run connectivity tests
 echo ""
@@ -343,8 +361,7 @@ echo "=== Waiting for post-renewal config ==="
 wait_for_file /shared/renewal-config-ready "renewal config"
 
 echo "Renewal config ready, reconnecting..."
-pkill openvpn || true
-sleep 2
+stop_openvpn || exit 1
 
 openvpn --config /shared/client.ovpn --daemon --log /var/log/openvpn-renewal.log
 
@@ -354,8 +371,7 @@ wait_for_tun_ipv4 "VPN connection after renewal" /var/log/openvpn-renewal.log
 echo "=== VPN Connected after renewal! ==="
 ip addr show tun0
 
-echo "Waiting for routing to stabilize..."
-sleep 5
+wait_until "pushed routes after renewal" 30 1 vpn_ready /var/log/openvpn-renewal.log
 
 echo "Test: Pinging VPN gateway after renewal ($VPN_GATEWAY)..."
 wait_for_gateway_ping "VPN gateway after renewal"
@@ -389,8 +405,7 @@ echo "Revoke test client config found!"
 
 # Disconnect current VPN (testclient) before connecting with revoke test client
 echo "Disconnecting current VPN connection..."
-pkill openvpn || true
-sleep 2
+stop_openvpn || exit 1
 
 # Connect with revoke test client
 echo "Connecting with '$REVOKE_CLIENT' certificate..."
@@ -415,9 +430,7 @@ echo "Waiting for server to revoke certificate and disconnect us..."
 if wait_until "server to revoke and disconnect client" "$WAIT_TIMEOUT_REVOKE" 1 gateway_unreachable; then
 	echo "Disconnect detected: cannot ping VPN gateway"
 	echo "PASS: Client was auto-disconnected by revoke"
-	# Kill openvpn process to clean up
-	pkill openvpn 2>/dev/null || true
-	sleep 1
+	stop_openvpn || exit 1
 else
 	echo "FAIL: Client was not disconnected within 60 seconds"
 	exit 1
@@ -433,7 +446,9 @@ wait_for_file /shared/revoke-try-reconnect "reconnect signal"
 # Try to reconnect with the now-revoked certificate (should fail)
 echo "Attempting to reconnect with revoked certificate (should fail)..."
 rm -f /var/log/openvpn-revoke-fail.log
-openvpn --config "/shared/$REVOKE_CLIENT.ovpn" --daemon --log /var/log/openvpn-revoke-fail.log
+# The server drops the handshake without telling the client, so the client
+# only logs a TLS error when the handshake window ends. Shorten it from 60s.
+openvpn --config "/shared/$REVOKE_CLIENT.ovpn" --hand-window 10 --daemon --log /var/log/openvpn-revoke-fail.log
 
 # Wait and check if connection fails
 # The connection should fail due to certificate being revoked
@@ -519,8 +534,7 @@ echo "Passphrase test client config found!"
 
 # Disconnect current VPN before connecting with passphrase client
 echo "Disconnecting current VPN connection..."
-pkill openvpn || true
-sleep 2
+stop_openvpn || exit 1
 
 # Connect with passphrase-protected client using --askpass
 echo "Connecting with '$PASSPHRASE_CLIENT' certificate (passphrase-protected)..."
